@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -17,7 +18,11 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, PhysicalPosition, Position};
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{TrayIcon, TrayIconBuilder},
+    Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct StatusPayload {
@@ -36,6 +41,46 @@ struct PermissionStatus {
     microphone: String,
     accessibility: bool,
     input_monitoring: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppSettings {
+    onboarding_completed: bool,
+    launch_at_login: bool,
+    transcript_logging: bool,
+    log_retention_days: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            onboarding_completed: false,
+            launch_at_login: false,
+            transcript_logging: false,
+            log_retention_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AppSnapshot {
+    settings: AppSettings,
+    permissions: PermissionStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnosticsPayload {
+    settings: AppSettings,
+    permissions: PermissionStatus,
+    worker_path: String,
+    worker_exists: bool,
+    model_path: String,
+    model_exists: bool,
+    python_path: String,
+    log_path: String,
+    transcript_log_path: String,
+    logs: String,
+    transcript_logs: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +112,11 @@ struct LocalFlow {
     _worker: Worker,
     audio_tx: Sender<AudioCommand>,
     current_recording_id: AtomicU64,
+}
+
+struct TrayState {
+    _tray: TrayIcon<tauri::Wry>,
+    launch_at_login_item: CheckMenuItem<tauri::Wry>,
 }
 
 enum AudioCommand {
@@ -159,9 +209,15 @@ impl Worker {
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().flatten() {
-                debug_log(&format!("worker stdout {line}"));
                 match serde_json::from_str::<WorkerMessage>(&line) {
-                    Ok(message) => handle_worker_message(&app_for_stdout, message),
+                    Ok(message) => {
+                        debug_log(&format!(
+                            "worker stdout type={} chars={}",
+                            message.message_type,
+                            message.text.as_ref().map(|text| text.chars().count()).unwrap_or(0)
+                        ));
+                        handle_worker_message(&app_for_stdout, message);
+                    }
                     Err(err) => emit_status(
                         &app_for_stdout,
                         "error",
@@ -252,7 +308,7 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                                 "recording session started id={} sample_rate={}",
                                 new_session.id, new_session.sample_rate
                             ));
-                            show_bubble(&app);
+                            show_activity_window(&app);
                             emit_status(&app, "recording", Some("Listening locally..."), None);
                             last_partial = Instant::now();
                             partial_seq = 0;
@@ -260,7 +316,7 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                         }
                         Err(err) => {
                             debug_log(&format!("recording start error {err}"));
-                            show_bubble(&app);
+                            show_activity_window(&app);
                             emit_status(&app, "error", Some(&err), None);
                         }
                     }
@@ -370,7 +426,7 @@ fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &ta
         samples.len() as f32 / session.sample_rate as f32
     ));
     if samples.len() < (session.sample_rate as usize / 8) {
-        show_bubble(app);
+        show_activity_window(app);
         emit_status(
             app,
             "error",
@@ -383,7 +439,7 @@ fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &ta
     let path = temp_wav_path(session.id, "final");
     if let Err(err) = write_wav(&path, session.sample_rate, &samples) {
         debug_log(&format!("final wav write failed {err}"));
-        show_bubble(app);
+        show_activity_window(app);
         emit_status(
             app,
             "error",
@@ -393,7 +449,7 @@ fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &ta
         return;
     }
 
-    show_bubble(app);
+    show_activity_window(app);
     debug_log(&format!("final wav written {}", path.display()));
     emit_status(app, "transcribing", Some("Finishing locally..."), None);
     if let Err(err) = worker.send("final", session.id, &path, true) {
@@ -418,6 +474,7 @@ fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
                 emit_status(app, "error", Some("No speech detected."), None);
                 return;
             }
+            maybe_log_transcript(app, &text);
 
             let _ = app.emit(
                 "localflow://final",
@@ -433,7 +490,7 @@ fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
                     debug_log(&format!("insert_text failed {err}"));
                     let _ = copy_to_clipboard(&text);
                     if err.contains("Accessibility") {
-                        show_bubble(app);
+                        show_activity_window(app);
                         emit_status(app, "permission_needed", Some(&err), Some(&text));
                     } else {
                         emit_status(
@@ -628,6 +685,12 @@ fn emit_status(
 
 fn show_bubble(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = app.emit("localflow://view", "bubble");
+        let _ = window.set_size(Size::Logical(LogicalSize {
+            width: 520.0,
+            height: 96.0,
+        }));
+        let _ = window.set_focusable(false);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_always_on_top(true);
@@ -638,6 +701,41 @@ fn show_bubble(app: &tauri::AppHandle) {
             let y = pos.y + 80;
             let _ = window.set_position(Position::Physical(PhysicalPosition { x, y }));
         }
+    }
+}
+
+fn show_activity_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let panel_is_open = window
+            .is_visible()
+            .unwrap_or(false)
+            && window
+                .inner_size()
+                .map(|size| size.height > 220)
+                .unwrap_or(false);
+
+        if panel_is_open {
+            let _ = window.show();
+            let _ = window.set_focusable(true);
+            return;
+        }
+    }
+    show_bubble(app);
+}
+
+fn show_panel(app: &tauri::AppHandle, view: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = app.emit("localflow://view", view);
+        let _ = window.set_size(Size::Logical(LogicalSize {
+            width: 760.0,
+            height: 620.0,
+        }));
+        let _ = window.set_focusable(true);
+        let _ = window.set_always_on_top(false);
+        let _ = window.center();
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
@@ -655,6 +753,101 @@ fn copy_text(text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn check_permissions() -> PermissionStatus {
+    permission_status()
+}
+
+#[tauri::command]
+fn get_app_snapshot(app: tauri::AppHandle) -> AppSnapshot {
+    AppSnapshot {
+        settings: load_settings(&app),
+        permissions: permission_status(),
+    }
+}
+
+#[tauri::command]
+fn complete_onboarding(app: tauri::AppHandle, launch_at_login: bool) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.onboarding_completed = true;
+    settings.launch_at_login = launch_at_login;
+    save_settings(&app, &settings)?;
+    set_launch_agent(&app, launch_at_login)?;
+    update_tray_launch_item(&app, launch_at_login);
+    hide_bubble(app.clone());
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn set_launch_at_login(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.launch_at_login = enabled;
+    save_settings(&app, &settings)?;
+    set_launch_agent(&app, enabled)?;
+    update_tray_launch_item(&app, enabled);
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn set_transcript_logging(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.transcript_logging = enabled;
+    save_settings(&app, &settings)?;
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn set_log_retention_days(app: tauri::AppHandle, days: u32) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.log_retention_days = days.clamp(1, 3650);
+    save_settings(&app, &settings)?;
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn open_onboarding(app: tauri::AppHandle) {
+    show_panel(&app, "onboarding");
+}
+
+#[tauri::command]
+fn open_diagnostics(app: tauri::AppHandle) {
+    show_panel(&app, "diagnostics");
+}
+
+#[tauri::command]
+fn read_diagnostics(app: tauri::AppHandle) -> DiagnosticsPayload {
+    let worker_path = resolve_worker_path(&app);
+    let model_path = resolve_model_path(&app);
+    let python_path = resolve_python_path();
+    let log_path = app_log_path();
+    let transcript_log_path = transcript_log_path();
+
+    DiagnosticsPayload {
+        settings: load_settings(&app),
+        permissions: permission_status(),
+        worker_exists: worker_path.exists(),
+        worker_path: worker_path.display().to_string(),
+        model_exists: model_path.exists(),
+        model_path: model_path.display().to_string(),
+        python_path: python_path.display().to_string(),
+        log_path: log_path.display().to_string(),
+        transcript_log_path: transcript_log_path.display().to_string(),
+        logs: tail_file(&log_path, 180),
+        transcript_logs: tail_file(&transcript_log_path, 120),
+    }
+}
+
+fn permission_status() -> PermissionStatus {
     PermissionStatus {
         microphone: "unknown".to_string(),
         accessibility: accessibility_trusted(),
@@ -676,6 +869,158 @@ fn open_accessibility_settings() -> Result<(), String> {
             .map_err(|err| format!("Could not open System Settings: {err}"))?;
     }
     Ok(())
+}
+
+fn app_support_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("LocalFlow")
+    } else {
+        std::env::temp_dir().join("LocalFlow")
+    }
+}
+
+fn logs_dir() -> PathBuf {
+    app_support_dir().join("logs")
+}
+
+fn app_log_path() -> PathBuf {
+    logs_dir().join("localflow.log")
+}
+
+fn transcript_log_path() -> PathBuf {
+    logs_dir().join("transcripts.log")
+}
+
+fn settings_path() -> PathBuf {
+    app_support_dir().join("settings.json")
+}
+
+fn load_settings(_app: &tauri::AppHandle) -> AppSettings {
+    let path = settings_path();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(_app: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("Could not create settings dir: {err}"))?;
+    }
+    let raw = serde_json::to_string_pretty(settings)
+        .map_err(|err| format!("Could not serialize settings: {err}"))?;
+    fs::write(path, raw).map_err(|err| format!("Could not save settings: {err}"))
+}
+
+fn launch_agent_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.localflow.desktop.plist")
+    } else {
+        std::env::temp_dir().join("dev.localflow.desktop.plist")
+    }
+}
+
+fn set_launch_agent(_app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let path = launch_agent_path();
+    if enabled {
+        let executable = std::env::current_exe()
+            .map_err(|err| format!("Could not resolve LocalFlow executable: {err}"))?;
+        let executable = escape_xml(&executable.display().to_string());
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.localflow.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{executable}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+        );
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Could not create LaunchAgents dir: {err}"))?;
+        }
+        fs::write(path, plist).map_err(|err| format!("Could not write LaunchAgent: {err}"))?;
+    } else if path.exists() {
+        fs::remove_file(path).map_err(|err| format!("Could not remove LaunchAgent: {err}"))?;
+    }
+    Ok(())
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn update_tray_launch_item(app: &tauri::AppHandle, enabled: bool) {
+    if let Some(tray) = app.try_state::<TrayState>() {
+        let _ = tray.launch_at_login_item.set_checked(enabled);
+    }
+}
+
+fn tail_file(path: &Path, max_lines: usize) -> String {
+    fs::read_to_string(path)
+        .map(|raw| {
+            let mut lines = raw.lines().rev().take(max_lines).collect::<Vec<_>>();
+            lines.reverse();
+            lines.join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn maybe_log_transcript(app: &tauri::AppHandle, text: &str) {
+    let settings = load_settings(app);
+    if !settings.transcript_logging {
+        return;
+    }
+    let path = transcript_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    prune_transcript_log(&path, timestamp, settings.log_retention_days);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{timestamp}\t{}", text.replace('\n', " "));
+    }
+}
+
+fn prune_transcript_log(path: &Path, now: u64, retention_days: u32) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let cutoff = now.saturating_sub(retention_days as u64 * 24 * 60 * 60);
+    let kept = raw
+        .lines()
+        .filter(|line| {
+            line.split_once('\t')
+                .and_then(|(stamp, _)| stamp.parse::<u64>().ok())
+                .map(|stamp| stamp >= cutoff)
+                .unwrap_or(true)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = fs::write(path, if kept.is_empty() { kept } else { format!("{kept}\n") });
 }
 
 #[cfg(target_os = "macos")]
@@ -707,8 +1052,15 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     result
 }
 
+fn read_clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut clipboard| clipboard.get_text().ok())
+}
+
 fn insert_text(text: &str) -> Result<(), String> {
     debug_log(&format!("insert_text chars={}", text.chars().count()));
+    let previous_clipboard = read_clipboard_text();
     copy_to_clipboard(text)?;
     if !accessibility_trusted() {
         debug_log("accessibility missing; copied fallback only");
@@ -730,6 +1082,13 @@ fn insert_text(text: &str) -> Result<(), String> {
         key_up.set_flags(CGEventFlags::CGEventFlagCommand);
         key_down.post(core_graphics::event::CGEventTapLocation::HID);
         key_up.post(core_graphics::event::CGEventTapLocation::HID);
+        if let Some(previous) = previous_clipboard {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(650));
+                let _ = copy_to_clipboard(&previous);
+                debug_log("clipboard restored after paste");
+            });
+        }
         Ok(())
     }
 
@@ -737,6 +1096,95 @@ fn insert_text(text: &str) -> Result<(), String> {
     {
         Err("Text insertion is currently implemented for macOS only.".to_string())
     }
+}
+
+fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
+    let status = MenuItem::with_id(
+        app,
+        "status",
+        "LocalFlow ready - Option + Space",
+        false,
+        None::<&str>,
+    )
+    .map_err(|err| format!("Could not create tray status item: {err}"))?;
+    let onboarding = MenuItem::with_id(app, "onboarding", "Open Onboarding", true, None::<&str>)
+        .map_err(|err| format!("Could not create onboarding menu item: {err}"))?;
+    let diagnostics = MenuItem::with_id(app, "diagnostics", "Open Diagnostics", true, None::<&str>)
+        .map_err(|err| format!("Could not create diagnostics menu item: {err}"))?;
+    let permissions = MenuItem::with_id(
+        app,
+        "permissions",
+        "Open Accessibility Settings",
+        true,
+        None::<&str>,
+    )
+    .map_err(|err| format!("Could not create permissions menu item: {err}"))?;
+    let launch = CheckMenuItem::with_id(
+        app,
+        "launch_at_login",
+        "Launch at Login",
+        true,
+        load_settings(app.handle()).launch_at_login,
+        None::<&str>,
+    )
+    .map_err(|err| format!("Could not create launch-at-login menu item: {err}"))?;
+    let quit = MenuItem::with_id(app, "quit", "Quit LocalFlow", true, None::<&str>)
+        .map_err(|err| format!("Could not create quit menu item: {err}"))?;
+    let sep1 = PredefinedMenuItem::separator(app)
+        .map_err(|err| format!("Could not create tray separator: {err}"))?;
+    let sep2 = PredefinedMenuItem::separator(app)
+        .map_err(|err| format!("Could not create tray separator: {err}"))?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status,
+            &sep1,
+            &onboarding,
+            &diagnostics,
+            &permissions,
+            &launch,
+            &sep2,
+            &quit,
+        ],
+    )
+    .map_err(|err| format!("Could not create tray menu: {err}"))?;
+
+    let mut builder = TrayIconBuilder::with_id("localflow")
+        .tooltip("LocalFlow")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id().0.as_str() {
+            "onboarding" => show_panel(app, "onboarding"),
+            "diagnostics" => show_panel(app, "diagnostics"),
+            "permissions" => {
+                let _ = open_accessibility_settings();
+            }
+            "launch_at_login" => {
+                let mut settings = load_settings(app);
+                let next = !settings.launch_at_login;
+                settings.launch_at_login = next;
+                if save_settings(app, &settings).is_ok() && set_launch_agent(app, next).is_ok() {
+                    update_tray_launch_item(app, next);
+                    let _ = app.emit("localflow://settings", settings);
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).icon_as_template(true);
+    }
+
+    let tray = builder
+        .build(app)
+        .map_err(|err| format!("Could not create tray icon: {err}"))?;
+    app.manage(TrayState {
+        _tray: tray,
+        launch_at_login_item: launch,
+    });
+    Ok(())
 }
 
 fn register_hotkey(app: &mut tauri::App, flow: Arc<LocalFlow>) -> Result<(), String> {
@@ -756,14 +1204,14 @@ fn register_hotkey(app: &mut tauri::App, flow: Arc<LocalFlow>) -> Result<(), Str
                 HotKeyState::Pressed => {
                     debug_log("hotkey pressed");
                     if let Err(err) = flow.start_recording(app_handle.clone()) {
-                        show_bubble(&app_handle);
+                        show_activity_window(&app_handle);
                         emit_status(&app_handle, "error", Some(&err), None);
                     }
                 }
                 HotKeyState::Released => {
                     debug_log("hotkey released");
                     if let Err(err) = flow.stop_recording(app_handle.clone()) {
-                        show_bubble(&app_handle);
+                        show_activity_window(&app_handle);
                         emit_status(&app_handle, "error", Some(&err), None);
                     }
                 }
@@ -779,17 +1227,32 @@ pub fn run() {
     debug_log("app run");
     tauri::Builder::default()
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let app_handle = app.handle().clone();
             let flow = Arc::new(LocalFlow::new(&app_handle).map_err(setup_error)?);
+            setup_tray(app).map_err(setup_error)?;
             register_hotkey(app, flow.clone()).map_err(setup_error)?;
             app.manage(flow);
+            if !load_settings(&app_handle).onboarding_completed {
+                show_panel(&app_handle, "onboarding");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             check_permissions,
+            complete_onboarding,
             copy_text,
+            get_app_snapshot,
             hide_bubble,
-            open_permission_settings
+            open_diagnostics,
+            open_onboarding,
+            open_permission_settings,
+            read_diagnostics,
+            set_launch_at_login,
+            set_log_retention_days,
+            set_transcript_logging
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalFlow");
@@ -808,11 +1271,12 @@ fn debug_log(message: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/localflow-debug.log")
-    {
-        let _ = writeln!(file, "{timestamp} {message}");
+    for path in [app_log_path(), PathBuf::from("/tmp/localflow-debug.log")] {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{timestamp} {message}");
+        }
     }
 }
