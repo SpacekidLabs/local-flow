@@ -1,0 +1,14 @@
+node_modules
+dist
+target
+src-tauri/target
+.DS_Store
+.env
+*.log
+*.wav
+models/distil-small.en/*
+!models/distil-small.en/.gitkeep
+worker/__pycache__
+__pycache__
+**/__pycache__
+.venv
