@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  BookOpenText,
   Check,
   ClipboardCheck,
   Copy,
@@ -48,6 +49,7 @@ type AppSettings = {
   launch_at_login: boolean;
   transcript_logging: boolean;
   log_retention_days: number;
+  dictation_hotwords: string;
 };
 
 type AppSnapshot = {
@@ -77,6 +79,7 @@ const defaultSettings: AppSettings = {
   launch_at_login: false,
   transcript_logging: false,
   log_retention_days: 30,
+  dictation_hotwords: "",
 };
 
 const defaultPermissions: PermissionStatus = {
@@ -120,7 +123,8 @@ function Pill({ ok, children }: { ok: boolean; children: React.ReactNode }) {
 }
 
 function App() {
-  const isOverlayWindow = getCurrentWindow().label === "main";
+  const surface = new URLSearchParams(window.location.search).get("surface");
+  const isOverlayWindow = surface ? surface === "overlay" : getCurrentWindow().label === "main";
   const [view, setView] = useState<ViewMode>(isOverlayWindow ? "bubble" : "diagnostics");
   const [status, setStatus] = useState<StatusPayload>(idlePayload);
   const [partial, setPartial] = useState("");
@@ -130,6 +134,9 @@ function App() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsPayload | null>(null);
   const [testText, setTestText] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
+  const [panelRevision, setPanelRevision] = useState(0);
+  const [panelClosing, setPanelClosing] = useState(false);
+  const audioTarget = useRef(0);
 
   const refreshSnapshot = () =>
     invoke<AppSnapshot>("get_app_snapshot").then((snapshot) => {
@@ -149,6 +156,7 @@ function App() {
   useEffect(() => {
     const unlisteners = [
       listen<StatusPayload>("localflow://status", (event) => {
+        if (!isOverlayWindow) return;
         setStatus(event.payload);
         if (event.payload.state === "recording" && !event.payload.transcript) {
           setPartial("");
@@ -158,18 +166,23 @@ function App() {
         }
       }),
       listen<{ text: string }>("localflow://partial", (event) => {
+        if (!isOverlayWindow) return;
         setPartial(event.payload.text);
       }),
       listen<{ text: string }>("localflow://final", (event) => {
+        if (!isOverlayWindow) return;
         setPartial(event.payload.text);
       }),
       listen<{ level: number }>("localflow://audio-level", (event) => {
-        setAudioLevel(event.payload.level);
+        if (!isOverlayWindow) return;
+        audioTarget.current = Math.max(0, Math.min(1, event.payload.level));
       }),
       listen<ViewMode>("localflow://view", (event) => {
         if (isOverlayWindow) {
           setView("bubble");
-        } else {
+        } else if (event.payload !== "bubble") {
+          setPanelClosing(false);
+          setPanelRevision((revision) => revision + 1);
           setView(event.payload);
           if (event.payload === "diagnostics") refreshDiagnostics().catch(() => undefined);
         }
@@ -195,15 +208,36 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if ((status.state === "inserted" || status.state === "copied") && isOverlayWindow) {
+    const isTransient = ["inserted", "copied", "error"].includes(status.state);
+    if (isTransient && isOverlayWindow) {
+      const delay = status.state === "inserted" ? 1100 : status.state === "copied" ? 3200 : 4200;
       const timer = window.setTimeout(() => {
         setStatus(idlePayload);
         setPartial("");
         invoke("collapse_bubble").catch(() => undefined);
-      }, status.state === "inserted" ? 1100 : 3200);
+      }, delay);
       return () => window.clearTimeout(timer);
     }
   }, [isOverlayWindow, status.state]);
+
+  useEffect(() => {
+    if (status.state !== "recording") {
+      audioTarget.current = 0;
+      setAudioLevel(0);
+      return;
+    }
+
+    let frame = 0;
+    const animateAudio = () => {
+      setAudioLevel((current) => {
+        const next = current + (audioTarget.current - current) * 0.34;
+        return Math.abs(next - audioTarget.current) < 0.008 ? audioTarget.current : next;
+      });
+      frame = window.requestAnimationFrame(animateAudio);
+    };
+    frame = window.requestAnimationFrame(animateAudio);
+    return () => window.cancelAnimationFrame(frame);
+  }, [status.state]);
 
   useEffect(() => {
     const refreshPermissions = () => {
@@ -235,9 +269,20 @@ function App() {
     getCurrentWindow().startDragging().catch(() => undefined);
   };
 
+  const closePanel = () => {
+    if (panelClosing) return;
+    setPanelClosing(true);
+    window.setTimeout(() => {
+      invoke("close_panel").catch(() => setPanelClosing(false));
+    }, 140);
+  };
+
   if (view === "onboarding") {
     return (
-      <main className="panelShell">
+      <main
+        className={`panelShell ${panelClosing ? "closing" : ""}`}
+        key={`onboarding-${panelRevision}`}
+      >
         <section className="panel setupPanel">
           <header className="productHeader" onMouseDown={startDragging}>
             <div className="brandLockup">
@@ -249,7 +294,7 @@ function App() {
                 <span>Private voice typing</span>
               </div>
             </div>
-            <button className="ghostButton" onClick={() => invoke("close_panel")}>
+            <button className="ghostButton" onClick={closePanel}>
               Set up later
             </button>
           </header>
@@ -350,7 +395,10 @@ function App() {
   if (view === "diagnostics") {
     const data = diagnostics;
     return (
-      <main className="panelShell">
+      <main
+        className={`panelShell ${panelClosing ? "closing" : ""}`}
+        key={`diagnostics-${panelRevision}`}
+      >
         <section className="panel settingsPanel">
           <header className="productHeader" onMouseDown={startDragging}>
             <div className="brandLockup">
@@ -362,7 +410,7 @@ function App() {
                 <span>Settings</span>
               </div>
             </div>
-            <button className="ghostButton" onClick={() => invoke("close_panel")}>
+            <button className="ghostButton" onClick={closePanel}>
               Close
             </button>
           </header>
@@ -432,6 +480,39 @@ function App() {
                         })
                         .then(refreshDiagnostics)
                     }
+                  />
+                </label>
+
+                <label className="preferenceRow vocabularyRow">
+                  <div className="preferenceIcon"><BookOpenText size={18} /></div>
+                  <span>
+                    <strong>Personal vocabulary</strong>
+                    <small>Names, acronyms, and product terms to recognize more reliably.</small>
+                  </span>
+                  <input
+                    className="vocabularyInput"
+                    type="text"
+                    value={settings.dictation_hotwords}
+                    placeholder="LocalFlow, UI/UX, company names…"
+                    onChange={(event) =>
+                      setSettings((current) => ({
+                        ...current,
+                        dictation_hotwords: event.target.value,
+                      }))
+                    }
+                    onBlur={(event) =>
+                      invoke<AppSnapshot>("set_dictation_hotwords", {
+                        hotwords: event.target.value,
+                      })
+                        .then((snapshot) => {
+                          setSettings(snapshot.settings);
+                          setPermissions(snapshot.permissions);
+                        })
+                        .then(refreshDiagnostics)
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                    }}
                   />
                 </label>
 
@@ -556,6 +637,7 @@ function App() {
           <button
             className="pillIconButton"
             title="Open LocalFlow settings"
+            aria-label="Open LocalFlow settings"
             onClick={() => invoke("open_diagnostics")}
           >
             <Settings size={17} />
@@ -566,6 +648,7 @@ function App() {
             <button
               className="pillCopyButton"
               title="Copy transcript"
+              aria-label="Copy transcript"
               onClick={() => invoke("copy_text", { text: partial })}
             >
               <Copy size={17} />

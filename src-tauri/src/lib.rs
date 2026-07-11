@@ -28,6 +28,11 @@ const BUBBLE_COMPACT_WIDTH: f64 = 220.0;
 const BUBBLE_COMPACT_HEIGHT: f64 = 68.0;
 const BUBBLE_EXPANDED_WIDTH: f64 = 420.0;
 const BUBBLE_EXPANDED_HEIGHT: f64 = 96.0;
+const FIRST_PARTIAL_DELAY: Duration = Duration::from_millis(1150);
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(1400);
+const PARTIAL_WINDOW_SECONDS: usize = 12;
+const AUDIO_PREALLOCATE_SECONDS: usize = 30;
+const MAX_HOTWORDS_CHARS: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 struct StatusPayload {
@@ -54,11 +59,13 @@ struct PermissionStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct AppSettings {
     onboarding_completed: bool,
     launch_at_login: bool,
     transcript_logging: bool,
     log_retention_days: u32,
+    dictation_hotwords: String,
 }
 
 impl Default for AppSettings {
@@ -68,6 +75,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             transcript_logging: false,
             log_retention_days: 30,
+            dictation_hotwords: String::new(),
         }
     }
 }
@@ -99,12 +107,86 @@ struct WorkerMessage {
     message_type: String,
     text: Option<String>,
     message: Option<String>,
+    recording_id: Option<u64>,
+    sequence: Option<u64>,
+    queue_ms: Option<f64>,
+    decode_ms: Option<f64>,
+    speech_seconds: Option<f64>,
 }
+
+#[derive(Debug, Default)]
+struct WorkerResponseState {
+    recording_id: Option<u64>,
+    latest_partial_sequence: Option<u64>,
+    partials_stale: bool,
+    final_handled: bool,
+}
+
+impl WorkerResponseState {
+    fn begin_recording(&mut self, recording_id: u64) {
+        self.recording_id = Some(recording_id);
+        self.latest_partial_sequence = None;
+        self.partials_stale = false;
+        self.final_handled = false;
+    }
+
+    fn note_partial_sent(&mut self, recording_id: u64, sequence: u64) {
+        if self.recording_id == Some(recording_id) && !self.partials_stale {
+            self.latest_partial_sequence = Some(sequence);
+        }
+    }
+
+    fn mark_partials_stale(&mut self, recording_id: u64) {
+        if self.recording_id == Some(recording_id) {
+            self.partials_stale = true;
+        }
+    }
+
+    fn accepts_partial(&self, recording_id: Option<u64>, sequence: Option<u64>) -> bool {
+        !self.partials_stale
+            && !self.final_handled
+            && recording_id.is_some()
+            && recording_id == self.recording_id
+            && sequence.is_some()
+            && sequence == self.latest_partial_sequence
+    }
+
+    fn take_final(&mut self, recording_id: Option<u64>) -> bool {
+        if recording_id.is_none() || recording_id != self.recording_id || self.final_handled {
+            return false;
+        }
+
+        self.partials_stale = true;
+        self.final_handled = true;
+        true
+    }
+
+    fn accepts_error(&self, recording_id: Option<u64>, sequence: Option<u64>) -> bool {
+        match recording_id {
+            None => true,
+            Some(recording_id) if self.recording_id != Some(recording_id) => false,
+            Some(_) if self.final_handled => false,
+            Some(_) => match (sequence, self.latest_partial_sequence) {
+                (Some(sequence), Some(latest_partial_sequence))
+                    if sequence <= latest_partial_sequence =>
+                {
+                    self.accepts_partial(recording_id, Some(sequence))
+                }
+                // Final commands receive a sequence from the worker even though Rust
+                // only assigns explicit sequence numbers to partial commands.
+                _ => true,
+            },
+        }
+    }
+}
+
+type SharedWorkerResponseState = Arc<Mutex<WorkerResponseState>>;
 
 struct RecordingSession {
     id: u64,
     sample_rate: u32,
     samples: Arc<Mutex<Vec<f32>>>,
+    hotwords: String,
     _stream: cpal::Stream,
 }
 
@@ -137,9 +219,10 @@ enum AudioCommand {
 impl LocalFlow {
     fn new(app: &tauri::AppHandle) -> Result<Self, String> {
         debug_log("initializing LocalFlow");
-        let worker = Worker::spawn(app)?;
+        let response_state = Arc::new(Mutex::new(WorkerResponseState::default()));
+        let worker = Worker::spawn(app, response_state.clone())?;
         let (audio_tx, audio_rx) = mpsc::channel();
-        spawn_audio_thread(worker.client(), audio_rx);
+        spawn_audio_thread(worker.client(), audio_rx, response_state);
 
         Ok(Self {
             _worker: worker,
@@ -170,7 +253,10 @@ impl LocalFlow {
 }
 
 impl Worker {
-    fn spawn(app: &tauri::AppHandle) -> Result<Self, String> {
+    fn spawn(
+        app: &tauri::AppHandle,
+        response_state: SharedWorkerResponseState,
+    ) -> Result<Self, String> {
         let script_path = resolve_worker_path(app);
         let model_path = resolve_model_path(app);
         debug_log(&format!(
@@ -227,15 +313,20 @@ impl Worker {
                 match serde_json::from_str::<WorkerMessage>(&line) {
                     Ok(message) => {
                         debug_log(&format!(
-                            "worker stdout type={} chars={}",
+                            "worker stdout type={} id={:?} seq={:?} chars={} queue_ms={:?} decode_ms={:?} speech_seconds={:?}",
                             message.message_type,
+                            message.recording_id,
+                            message.sequence,
                             message
                                 .text
                                 .as_ref()
                                 .map(|text| text.chars().count())
-                                .unwrap_or(0)
+                                .unwrap_or(0),
+                            message.queue_ms,
+                            message.decode_ms,
+                            message.speech_seconds,
                         ));
-                        handle_worker_message(&app_for_stdout, message);
+                        handle_worker_message(&app_for_stdout, &response_state, message);
                     }
                     Err(err) => emit_status(
                         &app_for_stdout,
@@ -282,17 +373,25 @@ impl WorkerClient {
         &self,
         command: &str,
         recording_id: u64,
+        sequence: Option<u64>,
         path: &Path,
         delete_after: bool,
+        hotwords: Option<&str>,
     ) -> Result<(), String> {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "type": command,
             "recording_id": recording_id,
             "path": path,
             "delete_after": delete_after
         });
+        if let Some(sequence) = sequence {
+            payload["sequence"] = serde_json::json!(sequence);
+        }
+        if let Some(hotwords) = hotwords.filter(|value| !value.trim().is_empty()) {
+            payload["hotwords"] = serde_json::json!(hotwords);
+        }
         debug_log(&format!(
-            "worker send command={command} id={recording_id} path={} exists={}",
+            "worker send command={command} id={recording_id} seq={sequence:?} path={} exists={}",
             path.display(),
             path.exists()
         ));
@@ -307,7 +406,11 @@ impl WorkerClient {
     }
 }
 
-fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
+fn spawn_audio_thread(
+    worker: WorkerClient,
+    rx: Receiver<AudioCommand>,
+    response_state: SharedWorkerResponseState,
+) {
     thread::spawn(move || {
         let mut session: Option<RecordingSession> = None;
         let mut last_partial = Instant::now();
@@ -327,6 +430,10 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                                 "recording session started id={} sample_rate={}",
                                 new_session.id, new_session.sample_rate
                             ));
+                            response_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .begin_recording(new_session.id);
                             show_activity_window(&app);
                             emit_status(&app, "recording", Some("Listening locally..."), None);
                             last_partial = Instant::now();
@@ -345,16 +452,23 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                     if let Some(done) = session.take() {
                         let _ =
                             app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
-                        finalize_recording(done, &worker, &app);
+                        finalize_recording(done, &worker, &app, &response_state);
                     } else {
                         debug_log("audio thread stop ignored because no session is active");
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(active) = session.as_ref() {
-                        if last_partial.elapsed() >= Duration::from_millis(1400) {
-                            partial_seq += 1;
-                            send_partial(active, &worker, partial_seq);
+                        let delay = if partial_seq == 0 {
+                            FIRST_PARTIAL_DELAY
+                        } else {
+                            PARTIAL_INTERVAL
+                        };
+                        if last_partial.elapsed() >= delay {
+                            let next_sequence = partial_seq + 1;
+                            if send_partial(active, &worker, &response_state, next_sequence) {
+                                partial_seq = next_sequence;
+                            }
                             last_partial = Instant::now();
                         }
                     }
@@ -380,7 +494,9 @@ fn create_recording_session(id: u64, app: &tauri::AppHandle) -> Result<Recording
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let config: cpal::StreamConfig = supported.clone().into();
-    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
+        sample_rate as usize * AUDIO_PREALLOCATE_SECONDS,
+    )));
     let samples_for_stream = samples.clone();
     let err_fn = |err| eprintln!("LocalFlow microphone stream error: {err}");
 
@@ -438,28 +554,70 @@ fn create_recording_session(id: u64, app: &tauri::AppHandle) -> Result<Recording
         id,
         sample_rate,
         samples,
+        hotwords: load_settings(app).dictation_hotwords,
         _stream: stream,
     })
 }
 
-fn send_partial(session: &RecordingSession, worker: &WorkerClient, seq: u64) {
-    let samples = snapshot_samples(&session.samples);
+fn send_partial(
+    session: &RecordingSession,
+    worker: &WorkerClient,
+    response_state: &SharedWorkerResponseState,
+    sequence: u64,
+) -> bool {
+    let (samples, total_samples) = snapshot_recent_samples(
+        &session.samples,
+        session.sample_rate,
+        PARTIAL_WINDOW_SECONDS,
+    );
     if samples.len() < session.sample_rate as usize {
-        return;
+        return false;
     }
     debug_log(&format!(
-        "partial seq={seq} samples={} seconds={:.2}",
+        "partial seq={sequence} samples={} seconds={:.2} total_seconds={:.2}",
         samples.len(),
-        samples.len() as f32 / session.sample_rate as f32
+        samples.len() as f32 / session.sample_rate as f32,
+        total_samples as f32 / session.sample_rate as f32,
     ));
 
-    let path = temp_wav_path(session.id, &format!("partial-{seq}"));
-    if write_wav(&path, session.sample_rate, &samples).is_ok() {
-        let _ = worker.send("partial", session.id, &path, true);
+    let path = temp_wav_path(session.id, &format!("partial-{sequence}"));
+    if let Err(err) = write_wav(&path, session.sample_rate, &samples) {
+        debug_log(&format!("partial wav write failed seq={sequence} {err}"));
+        return false;
     }
+
+    // Publish freshness before writing to the worker pipe: a very short decode could
+    // otherwise reach the stdout reader before the sequence becomes visible there.
+    response_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .note_partial_sent(session.id, sequence);
+    if let Err(err) = worker.send(
+        "partial",
+        session.id,
+        Some(sequence),
+        &path,
+        true,
+        Some(&session.hotwords),
+    ) {
+        debug_log(&format!("worker partial send failed seq={sequence} {err}"));
+        return false;
+    }
+
+    true
 }
 
-fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &tauri::AppHandle) {
+fn finalize_recording(
+    session: RecordingSession,
+    worker: &WorkerClient,
+    app: &tauri::AppHandle,
+    response_state: &SharedWorkerResponseState,
+) {
+    // No partial result may update the UI once the user has released the hotkey.
+    response_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .mark_partials_stale(session.id);
     let samples = snapshot_samples(&session.samples);
     debug_log(&format!(
         "finalize id={} samples={} seconds={:.2}",
@@ -494,25 +652,60 @@ fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &ta
     show_activity_window(app);
     debug_log(&format!("final wav written {}", path.display()));
     emit_status(app, "transcribing", Some("Finishing locally..."), None);
-    if let Err(err) = worker.send("final", session.id, &path, true) {
+    if let Err(err) = worker.send(
+        "final",
+        session.id,
+        None,
+        &path,
+        true,
+        Some(&session.hotwords),
+    ) {
         debug_log(&format!("worker final send failed {err}"));
         emit_status(app, "error", Some(&err), None);
     }
 }
 
-fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
+fn handle_worker_message(
+    app: &tauri::AppHandle,
+    response_state: &SharedWorkerResponseState,
+    message: WorkerMessage,
+) {
     debug_log(&format!(
-        "handle worker message type={}",
-        message.message_type
+        "handle worker message type={} id={:?} seq={:?}",
+        message.message_type, message.recording_id, message.sequence
     ));
     match message.message_type.as_str() {
         "ready" => emit_status(app, "idle", Some("Hold Option + Space"), None),
         "partial" => {
-            if let Some(text) = message.text.filter(|text| !text.trim().is_empty()) {
-                let _ = app.emit("localflow://partial", TranscriptPayload { text });
+            let fresh = response_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .accepts_partial(message.recording_id, message.sequence);
+            if !fresh {
+                debug_log(&format!(
+                    "ignored stale partial id={:?} seq={:?}",
+                    message.recording_id, message.sequence
+                ));
+                return;
             }
+
+            // An empty fresh partial intentionally clears text left by the previous decode.
+            let text = message.text.unwrap_or_default();
+            let _ = app.emit("localflow://partial", TranscriptPayload { text });
         }
         "final" => {
+            let fresh = response_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take_final(message.recording_id);
+            if !fresh {
+                debug_log(&format!(
+                    "ignored stale or duplicate final id={:?}",
+                    message.recording_id
+                ));
+                return;
+            }
+
             let text = message.text.unwrap_or_default();
             debug_log(&format!("final text chars={}", text.chars().count()));
             if text.trim().is_empty() {
@@ -549,17 +742,31 @@ fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
                 }
             }
         }
-        "error" => emit_status(
-            app,
-            "error",
-            Some(
-                message
-                    .message
-                    .as_deref()
-                    .unwrap_or("Transcription failed."),
-            ),
-            None,
-        ),
+        "error" => {
+            let fresh = response_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .accepts_error(message.recording_id, message.sequence);
+            if !fresh {
+                debug_log(&format!(
+                    "ignored stale worker error id={:?} seq={:?}",
+                    message.recording_id, message.sequence
+                ));
+                return;
+            }
+
+            emit_status(
+                app,
+                "error",
+                Some(
+                    message
+                        .message
+                        .as_deref()
+                        .unwrap_or("Transcription failed."),
+                ),
+                None,
+            );
+        }
         _ => {}
     }
 }
@@ -634,6 +841,29 @@ fn snapshot_samples(samples: &Arc<Mutex<Vec<f32>>>) -> Vec<f32> {
     samples
         .lock()
         .map(|samples| samples.clone())
+        .unwrap_or_default()
+}
+
+fn recent_sample_window(samples: &[f32], sample_rate: u32, max_seconds: usize) -> &[f32] {
+    let max_samples = (sample_rate as usize).saturating_mul(max_seconds);
+    let start = samples.len().saturating_sub(max_samples);
+    &samples[start..]
+}
+
+fn snapshot_recent_samples(
+    samples: &Arc<Mutex<Vec<f32>>>,
+    sample_rate: u32,
+    max_seconds: usize,
+) -> (Vec<f32>, usize) {
+    samples
+        .lock()
+        .map(|samples| {
+            let total_samples = samples.len();
+            (
+                recent_sample_window(&samples, sample_rate, max_seconds).to_vec(),
+                total_samples,
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -805,10 +1035,30 @@ fn elevate_overlay_window(window: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn elevate_overlay_window(_window: &tauri::WebviewWindow) {}
 
+#[cfg(target_os = "macos")]
+fn animate_overlay_resize(window: &tauri::WebviewWindow, width: f64, height: f64) {
+    use objc2_app_kit::NSWindow;
+
+    let window_for_main_thread = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Ok(native_window) = window_for_main_thread.ns_window() else {
+            return;
+        };
+        let native_window = unsafe { &*(native_window.cast::<NSWindow>()) };
+        let mut target_frame = native_window.frame();
+        target_frame.origin.x += (target_frame.size.width - width) / 2.0;
+        target_frame.size.width = width;
+        target_frame.size.height = height;
+        native_window.setFrame_display_animate(target_frame, true, true);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn animate_overlay_resize(_window: &tauri::WebviewWindow, _width: f64, _height: f64) {}
+
 fn show_bubble_at_size(app: &tauri::AppHandle, width: f64, height: f64) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = app.emit_to("main", "localflow://view", "bubble");
-        let _ = window.set_size(Size::Logical(LogicalSize { width, height }));
         let _ = window.set_focusable(false);
         let _ = window.set_visible_on_all_workspaces(true);
         let _ = window.unminimize();
@@ -819,17 +1069,33 @@ fn show_bubble_at_size(app: &tauri::AppHandle, width: f64, height: f64) {
             .cursor_position()
             .ok()
             .and_then(|cursor| window.monitor_from_point(cursor.x, cursor.y).ok().flatten());
+        let current_monitor = window.current_monitor().ok().flatten();
         let monitor = cursor_monitor.or_else(|| window.current_monitor().ok().flatten());
+        let animate_resize = window.is_visible().unwrap_or(false)
+            && current_monitor
+                .as_ref()
+                .zip(monitor.as_ref())
+                .map(|(current, target)| current.position() == target.position())
+                .unwrap_or(false);
+
+        if animate_resize {
+            animate_overlay_resize(&window, width, height);
+        } else {
+            let _ = window.set_size(Size::Logical(LogicalSize { width, height }));
+        }
+
         if let Some(monitor) = monitor {
-            let size = monitor.size();
-            let pos = monitor.position();
-            let scale = monitor.scale_factor();
-            let width = (width * scale).round() as i32;
-            let height = (height * scale).round() as i32;
-            let bottom_margin = (84.0 * scale).round() as i32;
-            let x = pos.x + ((size.width as i32 - width) / 2).max(12);
-            let y = pos.y + (size.height as i32 - height - bottom_margin).max(12);
-            let _ = window.set_position(Position::Physical(PhysicalPosition { x, y }));
+            if !animate_resize {
+                let size = monitor.size();
+                let pos = monitor.position();
+                let scale = monitor.scale_factor();
+                let width = (width * scale).round() as i32;
+                let height = (height * scale).round() as i32;
+                let bottom_margin = (84.0 * scale).round() as i32;
+                let x = pos.x + ((size.width as i32 - width) / 2).max(12);
+                let y = pos.y + (size.height as i32 - height - bottom_margin).max(12);
+                let _ = window.set_position(Position::Physical(PhysicalPosition { x, y }));
+            }
         }
         let _ = window.show();
         elevate_overlay_window(&window);
@@ -949,6 +1215,17 @@ fn set_log_retention_days(app: tauri::AppHandle, days: u32) -> Result<AppSnapsho
 }
 
 #[tauri::command]
+fn set_dictation_hotwords(app: tauri::AppHandle, hotwords: String) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.dictation_hotwords = normalize_hotwords(&hotwords);
+    save_settings(&app, &settings)?;
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
 fn open_onboarding(app: tauri::AppHandle) {
     show_panel(&app, "onboarding");
 }
@@ -1038,6 +1315,19 @@ fn load_settings(_app: &tauri::AppHandle) -> AppSettings {
         .ok()
         .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
         .unwrap_or_default()
+}
+
+fn normalize_hotwords(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches([',', ';', ' '])
+        .chars()
+        .take(MAX_HOTWORDS_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 fn save_settings(_app: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
@@ -1399,6 +1689,7 @@ pub fn run() {
             open_onboarding,
             open_permission_settings,
             read_diagnostics,
+            set_dictation_hotwords,
             set_launch_at_login,
             set_log_retention_days,
             set_transcript_logging
@@ -1427,5 +1718,90 @@ fn debug_log(message: &str) {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{timestamp} {message}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        normalize_hotwords, recent_sample_window, AppSettings, WorkerResponseState,
+        MAX_HOTWORDS_CHARS,
+    };
+
+    #[test]
+    fn worker_response_freshness_rejects_stale_missing_and_duplicate_results() {
+        let mut state = WorkerResponseState::default();
+        assert!(!state.accepts_partial(Some(7), Some(1)));
+        assert!(!state.take_final(Some(7)));
+
+        state.begin_recording(7);
+        state.note_partial_sent(7, 1);
+        assert!(state.accepts_partial(Some(7), Some(1)));
+        assert!(!state.accepts_partial(None, Some(1)));
+        assert!(!state.accepts_partial(Some(7), None));
+
+        state.note_partial_sent(7, 2);
+        assert!(!state.accepts_partial(Some(7), Some(1)));
+        assert!(state.accepts_partial(Some(7), Some(2)));
+        assert!(!state.accepts_partial(Some(6), Some(2)));
+
+        state.mark_partials_stale(7);
+        assert!(!state.accepts_partial(Some(7), Some(2)));
+        assert!(!state.accepts_error(Some(7), Some(2)));
+        assert!(state.accepts_error(None, None));
+
+        assert!(!state.take_final(None));
+        assert!(!state.take_final(Some(6)));
+        assert!(state.take_final(Some(7)));
+        assert!(!state.take_final(Some(7)));
+
+        state.begin_recording(8);
+        assert!(!state.take_final(Some(7)));
+        assert!(state.accepts_error(Some(8), None));
+        assert!(!state.accepts_error(Some(7), None));
+    }
+
+    #[test]
+    fn recent_sample_window_keeps_only_requested_tail() {
+        let samples: Vec<f32> = (0..10).map(|sample| sample as f32).collect();
+
+        assert_eq!(
+            recent_sample_window(&samples, 2, 3),
+            &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+        assert_eq!(recent_sample_window(&samples, 2, 10), samples.as_slice());
+        assert!(recent_sample_window(&samples, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn hotwords_are_normalized_and_bounded() {
+        assert_eq!(
+            normalize_hotwords("  LocalFlow,\n UI/UX,   GitHub  "),
+            "LocalFlow, UI/UX, GitHub"
+        );
+        assert_eq!(
+            normalize_hotwords(&"x".repeat(MAX_HOTWORDS_CHARS + 40))
+                .chars()
+                .count(),
+            MAX_HOTWORDS_CHARS
+        );
+    }
+
+    #[test]
+    fn older_settings_gain_an_empty_vocabulary_without_resetting() {
+        let settings: AppSettings = serde_json::from_str(
+            r#"{
+                "onboarding_completed": true,
+                "launch_at_login": true,
+                "transcript_logging": false,
+                "log_retention_days": 14
+            }"#,
+        )
+        .expect("legacy settings should deserialize");
+
+        assert!(settings.onboarding_completed);
+        assert!(settings.launch_at_login);
+        assert_eq!(settings.log_retention_days, 14);
+        assert!(settings.dictation_hotwords.is_empty());
     }
 }

@@ -15,6 +15,7 @@
       {
         "label": "main",
         "title": "LocalFlow",
+        "url": "index.html?surface=overlay",
         "width": 220,
         "height": 68,
         "decorations": false,
@@ -30,6 +31,7 @@
       {
         "label": "settings",
         "title": "LocalFlow Settings",
+        "url": "index.html?surface=settings",
         "width": 760,
         "height": 680,
         "decorations": false,

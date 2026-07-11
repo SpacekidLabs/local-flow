@@ -27,8 +27,10 @@ React floating bubble
 
 Rust handles the global hotkey, microphone recording, window visibility, worker
 process, clipboard fallback, and macOS Accessibility-driven paste simulation.
-The Python worker loads the model once, serves partial chunk transcriptions, and
-runs the final pass on key release.
+The Python worker loads the model once, coalesces live partial requests, and
+runs a priority final pass on key release. Partial decoding uses only a bounded
+recent window so long dictations do not make every live update progressively
+more expensive.
 
 ## Requirements
 
@@ -124,6 +126,16 @@ currently focused app. If Accessibility permission is missing or paste fails,
 LocalFlow keeps the transcript in the floating bubble and leaves it on the
 clipboard.
 
+LocalFlow uses voice activity detection for both live and final decoding, so
+silence and background noise clear the live preview instead of being treated as
+speech. Partial and final results use the same deterministic decode settings to
+reduce text churn. Whisper's own casing and punctuation are preserved.
+
+Add names, acronyms, and product terms under **Personal vocabulary** in the app
+settings. These hints are sent only to the local worker, and exact spellings are
+restored only when the corresponding words are already present in the decoded
+transcript.
+
 ## Permissions
 
 Microphone permission is required for local recording.
@@ -151,8 +163,14 @@ Useful worker overrides:
 ```bash
 LOCALFLOW_DEVICE=cpu
 LOCALFLOW_COMPUTE_TYPE=int8
+LOCALFLOW_HOTWORDS="LocalFlow, UI/UX, GitHub"
 LOCALFLOW_DEBUG_KEEP_AUDIO=1
 ```
+
+`LOCALFLOW_HOTWORDS` provides process-wide vocabulary hints. Vocabulary entered
+in the app is combined with it for each dictation. Temporary audio is deleted
+after successful and failed decodes unless debug audio retention is explicitly
+enabled.
 
 ## Troubleshooting
 
