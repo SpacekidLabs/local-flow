@@ -98,6 +98,18 @@ After signing, enable `/Applications/LocalFlow.app` in System Settings ->
 Privacy & Security -> Accessibility. Avoid rebuilding or replacing the app
 between approving Accessibility and testing paste insertion.
 
+Once the `LocalFlow Local Code Signing` identity exists, use the install script
+for every local build. It signs each build with the same designated requirement,
+replaces the app in `/Applications`, and relaunches that exact copy:
+
+```bash
+scripts/build_and_install_macos.sh
+```
+
+macOS should preserve Accessibility trust across these consistently signed
+updates. Ad-hoc debug bundles under `src-tauri/target` are intentionally not the
+copy to grant Accessibility permission to.
+
 ## Usage
 
 1. Launch LocalFlow.

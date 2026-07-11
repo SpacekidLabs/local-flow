@@ -24,6 +24,11 @@ use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size,
 };
 
+const BUBBLE_COMPACT_WIDTH: f64 = 220.0;
+const BUBBLE_COMPACT_HEIGHT: f64 = 68.0;
+const BUBBLE_EXPANDED_WIDTH: f64 = 420.0;
+const BUBBLE_EXPANDED_HEIGHT: f64 = 96.0;
+
 #[derive(Debug, Clone, Serialize)]
 struct StatusPayload {
     state: String,
@@ -34,6 +39,11 @@ struct StatusPayload {
 #[derive(Debug, Clone, Serialize)]
 struct TranscriptPayload {
     text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AudioLevelPayload {
+    level: f32,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +151,11 @@ impl LocalFlow {
     fn start_recording(self: &Arc<Self>, app: tauri::AppHandle) -> Result<(), String> {
         let id = self.current_recording_id.fetch_add(1, Ordering::SeqCst);
         debug_log(&format!("start_recording id={id}"));
+        // Show feedback before cpal opens the microphone. Opening an input stream can take
+        // long enough that a hold-to-talk overlay otherwise feels like it never appeared.
+        show_activity_window(&app);
+        let _ = app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
+        emit_status(&app, "recording", Some("Listening..."), None);
         self.audio_tx
             .send(AudioCommand::Start { app, id })
             .map_err(|_| "Audio recorder thread is unavailable.".to_string())
@@ -214,7 +229,11 @@ impl Worker {
                         debug_log(&format!(
                             "worker stdout type={} chars={}",
                             message.message_type,
-                            message.text.as_ref().map(|text| text.chars().count()).unwrap_or(0)
+                            message
+                                .text
+                                .as_ref()
+                                .map(|text| text.chars().count())
+                                .unwrap_or(0)
                         ));
                         handle_worker_message(&app_for_stdout, message);
                     }
@@ -302,7 +321,7 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                         debug_log("audio thread ignored start because a session is active");
                         continue;
                     }
-                    match create_recording_session(id) {
+                    match create_recording_session(id, &app) {
                         Ok(new_session) => {
                             debug_log(&format!(
                                 "recording session started id={} sample_rate={}",
@@ -324,6 +343,8 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
                 Ok(AudioCommand::Stop { app }) => {
                     debug_log("audio thread stop");
                     if let Some(done) = session.take() {
+                        let _ =
+                            app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
                         finalize_recording(done, &worker, &app);
                     } else {
                         debug_log("audio thread stop ignored because no session is active");
@@ -344,7 +365,7 @@ fn spawn_audio_thread(worker: WorkerClient, rx: Receiver<AudioCommand>) {
     });
 }
 
-fn create_recording_session(id: u64) -> Result<RecordingSession, String> {
+fn create_recording_session(id: u64, app: &tauri::AppHandle) -> Result<RecordingSession, String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -364,24 +385,45 @@ fn create_recording_session(id: u64) -> Result<RecordingSession, String> {
     let err_fn = |err| eprintln!("LocalFlow microphone stream error: {err}");
 
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| collect_f32(data, channels, &samples_for_stream),
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| collect_i16(data, channels, &samples_for_stream),
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &config,
-            move |data: &[u16], _| collect_u16(data, channels, &samples_for_stream),
-            err_fn,
-            None,
-        ),
+        cpal::SampleFormat::F32 => {
+            let app = app.clone();
+            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    let level = collect_f32(data, channels, &samples_for_stream);
+                    emit_audio_level(&app, level, &mut last_audio_emit);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let app = app.clone();
+            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    let level = collect_i16(data, channels, &samples_for_stream);
+                    emit_audio_level(&app, level, &mut last_audio_emit);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let app = app.clone();
+            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    let level = collect_u16(data, channels, &samples_for_stream);
+                    emit_audio_level(&app, level, &mut last_audio_emit);
+                },
+                err_fn,
+                None,
+            )
+        }
         other => {
             return Err(format!("Unsupported microphone sample format: {other:?}"));
         }
@@ -459,7 +501,10 @@ fn finalize_recording(session: RecordingSession, worker: &WorkerClient, app: &ta
 }
 
 fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
-    debug_log(&format!("handle worker message type={}", message.message_type));
+    debug_log(&format!(
+        "handle worker message type={}",
+        message.message_type
+    ));
     match message.message_type.as_str() {
         "ready" => emit_status(app, "idle", Some("Hold Option + Space"), None),
         "partial" => {
@@ -484,7 +529,8 @@ fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
             match insert_text(&text) {
                 Ok(()) => {
                     debug_log("insert_text ok");
-                    emit_status(app, "inserted", Some("Inserted."), Some(&text))
+                    emit_status(app, "inserted", Some("Inserted."), Some(&text));
+                    schedule_bubble_collapse(app, Duration::from_millis(1200));
                 }
                 Err(err) => {
                     debug_log(&format!("insert_text failed {err}"));
@@ -518,37 +564,70 @@ fn handle_worker_message(app: &tauri::AppHandle, message: WorkerMessage) {
     }
 }
 
-fn collect_f32(input: &[f32], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) {
+fn collect_f32(input: &[f32], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) -> f32 {
+    let mut energy = 0.0;
+    let mut count = 0;
     if let Ok(mut out) = samples.lock() {
         for frame in input.chunks(channels) {
             let sum: f32 = frame.iter().copied().sum();
-            out.push((sum / channels as f32).clamp(-1.0, 1.0));
+            let sample = (sum / channels as f32).clamp(-1.0, 1.0);
+            energy += sample * sample;
+            count += 1;
+            out.push(sample);
         }
     }
+    normalized_audio_level(energy, count)
 }
 
-fn collect_i16(input: &[i16], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) {
+fn collect_i16(input: &[i16], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) -> f32 {
+    let mut energy = 0.0;
+    let mut count = 0;
     if let Ok(mut out) = samples.lock() {
         for frame in input.chunks(channels) {
             let sum: f32 = frame
                 .iter()
                 .map(|sample| *sample as f32 / i16::MAX as f32)
                 .sum();
-            out.push((sum / channels as f32).clamp(-1.0, 1.0));
+            let sample = (sum / channels as f32).clamp(-1.0, 1.0);
+            energy += sample * sample;
+            count += 1;
+            out.push(sample);
         }
     }
+    normalized_audio_level(energy, count)
 }
 
-fn collect_u16(input: &[u16], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) {
+fn collect_u16(input: &[u16], channels: usize, samples: &Arc<Mutex<Vec<f32>>>) -> f32 {
+    let mut energy = 0.0;
+    let mut count = 0;
     if let Ok(mut out) = samples.lock() {
         for frame in input.chunks(channels) {
             let sum: f32 = frame
                 .iter()
                 .map(|sample| (*sample as f32 / u16::MAX as f32) * 2.0 - 1.0)
                 .sum();
-            out.push((sum / channels as f32).clamp(-1.0, 1.0));
+            let sample = (sum / channels as f32).clamp(-1.0, 1.0);
+            energy += sample * sample;
+            count += 1;
+            out.push(sample);
         }
     }
+    normalized_audio_level(energy, count)
+}
+
+fn normalized_audio_level(energy: f32, count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    ((energy / count as f32).sqrt() * 7.0).clamp(0.0, 1.0)
+}
+
+fn emit_audio_level(app: &tauri::AppHandle, level: f32, last_emitted: &mut Instant) {
+    if last_emitted.elapsed() < Duration::from_millis(45) {
+        return;
+    }
+    *last_emitted = Instant::now();
+    let _ = app.emit("localflow://audio-level", AudioLevelPayload { level });
 }
 
 fn snapshot_samples(samples: &Arc<Mutex<Vec<f32>>>) -> Vec<f32> {
@@ -683,52 +762,98 @@ fn emit_status(
     );
 }
 
-fn show_bubble(app: &tauri::AppHandle) {
+fn schedule_bubble_collapse(app: &tauri::AppHandle, delay: Duration) {
+    let app = app.clone();
+    thread::spawn(move || {
+        thread::sleep(delay);
+        emit_status(&app, "idle", Some("Hold Option + Space"), None);
+        show_bubble(&app);
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn elevate_overlay_window(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+
+    // kCGOverlayWindowLevel. This stays above application, floating, status, and menu windows
+    // without entering the screen-saver/lock-screen levels.
+    const OVERLAY_WINDOW_LEVEL: isize = 102;
+
+    let window_for_main_thread = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Ok(native_window) = window_for_main_thread.ns_window() else {
+            return;
+        };
+        let native_window = unsafe { &*(native_window.cast::<NSWindow>()) };
+        let behavior = native_window.collectionBehavior()
+            | NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::CanJoinAllApplications;
+        native_window.setCollectionBehavior(behavior);
+        native_window.setLevel(OVERLAY_WINDOW_LEVEL);
+        native_window.orderFrontRegardless();
+        debug_log(&format!(
+            "overlay native level={} collection_behavior={}",
+            native_window.level(),
+            native_window.collectionBehavior().0
+        ));
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn elevate_overlay_window(_window: &tauri::WebviewWindow) {}
+
+fn show_bubble_at_size(app: &tauri::AppHandle, width: f64, height: f64) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = app.emit("localflow://view", "bubble");
-        let _ = window.set_size(Size::Logical(LogicalSize {
-            width: 520.0,
-            height: 96.0,
-        }));
+        let _ = app.emit_to("main", "localflow://view", "bubble");
+        let _ = window.set_size(Size::Logical(LogicalSize { width, height }));
         let _ = window.set_focusable(false);
+        let _ = window.set_visible_on_all_workspaces(true);
         let _ = window.unminimize();
-        let _ = window.show();
         let _ = window.set_always_on_top(true);
-        if let Ok(Some(monitor)) = window.current_monitor() {
+        // Match the familiar dictation affordance: compact and centered just above the Dock.
+        // Monitor geometry is physical pixels, so scale the logical window dimensions too.
+        let cursor_monitor = window
+            .cursor_position()
+            .ok()
+            .and_then(|cursor| window.monitor_from_point(cursor.x, cursor.y).ok().flatten());
+        let monitor = cursor_monitor.or_else(|| window.current_monitor().ok().flatten());
+        if let Some(monitor) = monitor {
             let size = monitor.size();
             let pos = monitor.position();
-            let x = pos.x + ((size.width as i32 - 520) / 2).max(12);
-            let y = pos.y + 80;
+            let scale = monitor.scale_factor();
+            let width = (width * scale).round() as i32;
+            let height = (height * scale).round() as i32;
+            let bottom_margin = (84.0 * scale).round() as i32;
+            let x = pos.x + ((size.width as i32 - width) / 2).max(12);
+            let y = pos.y + (size.height as i32 - height - bottom_margin).max(12);
             let _ = window.set_position(Position::Physical(PhysicalPosition { x, y }));
         }
+        let _ = window.show();
+        elevate_overlay_window(&window);
     }
+}
+
+fn show_bubble(app: &tauri::AppHandle) {
+    debug_log("showing compact bubble");
+    show_bubble_at_size(app, BUBBLE_COMPACT_WIDTH, BUBBLE_COMPACT_HEIGHT);
 }
 
 fn show_activity_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let panel_is_open = window
-            .is_visible()
-            .unwrap_or(false)
-            && window
-                .inner_size()
-                .map(|size| size.height > 220)
-                .unwrap_or(false);
-
-        if panel_is_open {
-            let _ = window.show();
-            let _ = window.set_focusable(true);
-            return;
-        }
-    }
-    show_bubble(app);
+    debug_log("showing expanded bubble");
+    show_bubble_at_size(app, BUBBLE_EXPANDED_WIDTH, BUBBLE_EXPANDED_HEIGHT);
 }
 
 fn show_panel(app: &tauri::AppHandle, view: &str) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = app.emit("localflow://view", view);
+    emit_status(app, "idle", Some("Hold Option + Space"), None);
+    show_bubble(app);
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = app.emit_to("settings", "localflow://view", view);
         let _ = window.set_size(Size::Logical(LogicalSize {
             width: 760.0,
-            height: 620.0,
+            height: 680.0,
         }));
         let _ = window.set_focusable(true);
         let _ = window.set_always_on_top(false);
@@ -740,10 +865,16 @@ fn show_panel(app: &tauri::AppHandle, view: &str) {
 }
 
 #[tauri::command]
-fn hide_bubble(app: tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+fn collapse_bubble(app: tauri::AppHandle) {
+    show_bubble(&app);
+}
+
+#[tauri::command]
+fn close_panel(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
         let _ = window.hide();
     }
+    show_bubble(&app);
 }
 
 #[tauri::command]
@@ -765,14 +896,17 @@ fn get_app_snapshot(app: tauri::AppHandle) -> AppSnapshot {
 }
 
 #[tauri::command]
-fn complete_onboarding(app: tauri::AppHandle, launch_at_login: bool) -> Result<AppSnapshot, String> {
+fn complete_onboarding(
+    app: tauri::AppHandle,
+    launch_at_login: bool,
+) -> Result<AppSnapshot, String> {
     let mut settings = load_settings(&app);
     settings.onboarding_completed = true;
     settings.launch_at_login = launch_at_login;
     save_settings(&app, &settings)?;
     set_launch_agent(&app, launch_at_login)?;
     update_tray_launch_item(&app, launch_at_login);
-    hide_bubble(app.clone());
+    close_panel(app.clone());
     Ok(AppSnapshot {
         settings,
         permissions: permission_status(),
@@ -909,7 +1043,8 @@ fn load_settings(_app: &tauri::AppHandle) -> AppSettings {
 fn save_settings(_app: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
     let path = settings_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("Could not create settings dir: {err}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create settings dir: {err}"))?;
     }
     let raw = serde_json::to_string_pretty(settings)
         .map_err(|err| format!("Could not serialize settings: {err}"))?;
@@ -1020,7 +1155,14 @@ fn prune_transcript_log(path: &Path, now: u64, retention_days: u32) {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = fs::write(path, if kept.is_empty() { kept } else { format!("{kept}\n") });
+    let _ = fs::write(
+        path,
+        if kept.is_empty() {
+            kept
+        } else {
+            format!("{kept}\n")
+        },
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -1109,7 +1251,10 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
     .map_err(|err| format!("Could not create tray status item: {err}"))?;
     let onboarding = MenuItem::with_id(app, "onboarding", "Open Onboarding", true, None::<&str>)
         .map_err(|err| format!("Could not create onboarding menu item: {err}"))?;
-    let diagnostics = MenuItem::with_id(app, "diagnostics", "Open Diagnostics", true, None::<&str>)
+    let show_bubble_item =
+        MenuItem::with_id(app, "show_bubble", "Show LocalFlow", true, None::<&str>)
+            .map_err(|err| format!("Could not create show-bubble menu item: {err}"))?;
+    let diagnostics = MenuItem::with_id(app, "diagnostics", "Open Settings", true, None::<&str>)
         .map_err(|err| format!("Could not create diagnostics menu item: {err}"))?;
     let permissions = MenuItem::with_id(
         app,
@@ -1140,6 +1285,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
         &[
             &status,
             &sep1,
+            &show_bubble_item,
             &onboarding,
             &diagnostics,
             &permissions,
@@ -1155,6 +1301,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().0.as_str() {
+            "show_bubble" => show_bubble(app),
             "onboarding" => show_panel(app, "onboarding"),
             "diagnostics" => show_panel(app, "diagnostics"),
             "permissions" => {
@@ -1235,6 +1382,7 @@ pub fn run() {
             setup_tray(app).map_err(setup_error)?;
             register_hotkey(app, flow.clone()).map_err(setup_error)?;
             app.manage(flow);
+            show_bubble(&app_handle);
             if !load_settings(&app_handle).onboarding_completed {
                 show_panel(&app_handle, "onboarding");
             }
@@ -1242,10 +1390,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             check_permissions,
+            close_panel,
+            collapse_bubble,
             complete_onboarding,
             copy_text,
             get_app_snapshot,
-            hide_bubble,
             open_diagnostics,
             open_onboarding,
             open_permission_settings,

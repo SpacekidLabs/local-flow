@@ -15,16 +15,31 @@
       {
         "label": "main",
         "title": "LocalFlow",
-        "width": 520,
-        "height": 96,
+        "width": 220,
+        "height": 68,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
+        "visibleOnAllWorkspaces": true,
         "skipTaskbar": true,
         "resizable": false,
         "visible": false,
         "shadow": false,
         "focus": false
+      },
+      {
+        "label": "settings",
+        "title": "LocalFlow Settings",
+        "width": 760,
+        "height": 680,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false,
+        "shadow": false,
+        "focus": true
       }
     ],
     "security": {

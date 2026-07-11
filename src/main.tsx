@@ -2,16 +2,19 @@ import React, { useEffect, useMemo, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
   ClipboardCheck,
   Copy,
   FileText,
-  Loader2,
+  Keyboard,
+  LockKeyhole,
   Mic,
   Power,
   Settings,
   ShieldCheck,
+  Sparkles,
   TriangleAlert,
 } from "lucide-react";
 import "./styles.css";
@@ -82,6 +85,8 @@ const defaultPermissions: PermissionStatus = {
   input_monitoring: "not_required",
 };
 
+const analyzerShape = [0.34, 0.54, 0.78, 0.96, 0.62, 1, 0.74, 0.9, 0.58, 0.82, 0.68, 0.46, 0.76];
+
 function labelForState(state: FlowState) {
   switch (state) {
     case "recording":
@@ -115,7 +120,8 @@ function Pill({ ok, children }: { ok: boolean; children: React.ReactNode }) {
 }
 
 function App() {
-  const [view, setView] = useState<ViewMode>("bubble");
+  const isOverlayWindow = getCurrentWindow().label === "main";
+  const [view, setView] = useState<ViewMode>(isOverlayWindow ? "bubble" : "diagnostics");
   const [status, setStatus] = useState<StatusPayload>(idlePayload);
   const [partial, setPartial] = useState("");
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
@@ -123,13 +129,14 @@ function App() {
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsPayload | null>(null);
   const [testText, setTestText] = useState("");
+  const [audioLevel, setAudioLevel] = useState(0);
 
   const refreshSnapshot = () =>
     invoke<AppSnapshot>("get_app_snapshot").then((snapshot) => {
       setSettings(snapshot.settings);
       setPermissions(snapshot.permissions);
       setLaunchAtLogin(snapshot.settings.launch_at_login);
-      if (!snapshot.settings.onboarding_completed) setView("onboarding");
+      if (!isOverlayWindow && !snapshot.settings.onboarding_completed) setView("onboarding");
     });
 
   const refreshDiagnostics = () =>
@@ -156,9 +163,16 @@ function App() {
       listen<{ text: string }>("localflow://final", (event) => {
         setPartial(event.payload.text);
       }),
+      listen<{ level: number }>("localflow://audio-level", (event) => {
+        setAudioLevel(event.payload.level);
+      }),
       listen<ViewMode>("localflow://view", (event) => {
-        setView(event.payload);
-        if (event.payload === "diagnostics") refreshDiagnostics().catch(() => undefined);
+        if (isOverlayWindow) {
+          setView("bubble");
+        } else {
+          setView(event.payload);
+          if (event.payload === "diagnostics") refreshDiagnostics().catch(() => undefined);
+        }
       }),
       listen<AppSettings>("localflow://settings", (event) => {
         setSettings(event.payload);
@@ -181,81 +195,140 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (["inserted", "copied", "error"].includes(status.state) && view === "bubble") {
+    if ((status.state === "inserted" || status.state === "copied") && isOverlayWindow) {
       const timer = window.setTimeout(() => {
-        invoke("hide_bubble").catch(() => undefined);
-      }, 2600);
+        setStatus(idlePayload);
+        setPartial("");
+        invoke("collapse_bubble").catch(() => undefined);
+      }, status.state === "inserted" ? 1100 : 3200);
       return () => window.clearTimeout(timer);
     }
-  }, [status.state, view]);
+  }, [isOverlayWindow, status.state]);
+
+  useEffect(() => {
+    const refreshPermissions = () => {
+      invoke<PermissionStatus>("check_permissions").then(setPermissions).catch(() => undefined);
+    };
+    refreshPermissions();
+    const timer = window.setInterval(refreshPermissions, 2000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (view === "diagnostics") {
+      window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>(".settingsScroll")?.scrollTo({ top: 0 });
+      });
+    }
+  }, [view]);
 
   const primaryText = useMemo(() => {
     if (partial.trim()) return partial;
+    if (status.state === "recording") return "Listening…";
+    if (status.state === "transcribing") return "Turning speech into text…";
+    if (status.state === "inserting") return "Pasting into your active app…";
     return status.message || idlePayload.message || "";
-  }, [partial, status.message]);
+  }, [partial, status.message, status.state]);
+
+  const startDragging = (event: React.MouseEvent<HTMLElement>) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
+    getCurrentWindow().startDragging().catch(() => undefined);
+  };
 
   if (view === "onboarding") {
     return (
       <main className="panelShell">
-        <section className="panel">
-          <header className="panelHeader">
-            <div>
-              <h1>LocalFlow</h1>
-              <p>Local dictation for macOS power users.</p>
+        <section className="panel setupPanel">
+          <header className="productHeader" onMouseDown={startDragging}>
+            <div className="brandLockup">
+              <div className="brandMark" aria-hidden="true">
+                <Sparkles size={18} />
+              </div>
+              <div>
+                <strong>LocalFlow</strong>
+                <span>Private voice typing</span>
+              </div>
             </div>
-            <button className="ghostButton" onClick={() => invoke("hide_bubble")}>
-              Skip
+            <button className="ghostButton" onClick={() => invoke("close_panel")}>
+              Set up later
             </button>
           </header>
 
-          <div className="steps">
-            <div className="step">
-              <Mic size={20} />
+          <div className="welcomeHero">
+            <span className="eyebrow">ON-DEVICE DICTATION</span>
+            <h1>Speak. LocalFlow types.</h1>
+            <p>Fast voice input in every app, with audio and transcripts staying on your Mac.</p>
+            <div className="shortcutDemo" aria-label="Hold Option and Space to dictate">
+              <div>
+                <kbd>⌥</kbd>
+                <span>+</span>
+                <kbd className="spaceKey">Space</kbd>
+              </div>
+              <span>Hold to talk · release to insert</span>
+            </div>
+          </div>
+
+          <div className="setupCards">
+            <div className="setupCard">
+              <div className="setupIcon micIcon"><Mic size={19} /></div>
               <div>
                 <h2>Microphone</h2>
-                <p>Approve the macOS prompt the first time recording starts.</p>
+                <p>Needed only while you hold the shortcut.</p>
               </div>
               <Pill ok={permissions.microphone !== "denied"}>Ready</Pill>
             </div>
 
-            <div className="step">
-              <ShieldCheck size={20} />
+            <div className="setupCard">
+              <div className="setupIcon accessIcon"><ShieldCheck size={19} /></div>
               <div>
                 <h2>Accessibility</h2>
-                <p>Required for instant paste into the active app.</p>
+                <p>Lets LocalFlow insert text into the active app.</p>
               </div>
               <Pill ok={permissions.accessibility}>
                 {permissions.accessibility ? "Enabled" : "Needed"}
               </Pill>
-              <button className="iconButton" onClick={() => invoke("open_permission_settings")}>
-                <Settings size={17} />
-              </button>
+              {!permissions.accessibility && (
+                <button className="smallButton" onClick={() => invoke("open_permission_settings")}>
+                  Enable
+                </button>
+              )}
             </div>
 
-            <label className="checkRow">
+            <label className="setupCard toggleCard">
+              <div className="setupIcon launchIcon"><Power size={19} /></div>
+              <div>
+                <h2>Start automatically</h2>
+                <p>Keep LocalFlow ready after you sign in.</p>
+              </div>
               <input
+                className="switch"
                 type="checkbox"
                 checked={launchAtLogin}
                 onChange={(event) => setLaunchAtLogin(event.target.checked)}
               />
-              <Power size={18} />
-              <span>Launch LocalFlow at login</span>
             </label>
           </div>
 
           <div className="testStation">
             <div className="testHeader">
               <ClipboardCheck size={19} />
-              <h2>Test Station</h2>
+              <div>
+                <h2>Try it here</h2>
+                <p>Click the field, hold the shortcut, and speak.</p>
+              </div>
             </div>
             <textarea
               value={testText}
               onChange={(event) => setTestText(event.target.value)}
-              placeholder="Focus here, hold Option + Space, speak, then release."
+              placeholder="Your words will appear here…"
             />
           </div>
 
           <footer className="panelFooter">
+            <div className="privacyNote">
+              <LockKeyhole size={16} />
+              <span>No cloud, accounts, or telemetry</span>
+            </div>
             <button
               className="primaryButton"
               onClick={() =>
@@ -266,7 +339,7 @@ function App() {
                 })
               }
             >
-              Finish
+              Start using LocalFlow
             </button>
           </footer>
         </section>
@@ -278,131 +351,212 @@ function App() {
     const data = diagnostics;
     return (
       <main className="panelShell">
-        <section className="panel diagnosticsPanel">
-          <header className="panelHeader">
-            <div>
-              <h1>Diagnostics</h1>
-              <p>Local status, paths, and recent logs.</p>
+        <section className="panel settingsPanel">
+          <header className="productHeader" onMouseDown={startDragging}>
+            <div className="brandLockup">
+              <div className="brandMark" aria-hidden="true">
+                <Sparkles size={18} />
+              </div>
+              <div>
+                <strong>LocalFlow</strong>
+                <span>Settings</span>
+              </div>
             </div>
-            <button className="ghostButton" onClick={() => invoke("hide_bubble")}>
+            <button className="ghostButton" onClick={() => invoke("close_panel")}>
               Close
             </button>
           </header>
 
-          <div className="statusGrid">
-            <Pill ok={permissions.accessibility}>Accessibility</Pill>
-            <Pill ok={Boolean(data?.worker_exists)}>Worker</Pill>
-            <Pill ok={Boolean(data?.model_exists)}>Model</Pill>
-            <Pill ok={settings.launch_at_login}>Login</Pill>
-          </div>
+          <div className="settingsScroll">
+            <section className="readyCard">
+              <div className="readyCopy">
+                <span className="readyStatus"><i /> {permissions.accessibility ? "READY" : "ONE STEP LEFT"}</span>
+                <h1>{permissions.accessibility ? "Ready when you are." : "Enable instant insertion."}</h1>
+                <p>
+                  {permissions.accessibility
+                    ? "Hold the shortcut in any text field, speak naturally, then release."
+                    : "LocalFlow can already transcribe. Accessibility lets it paste the result for you."}
+                </p>
+              </div>
+              <div className="shortcutTile">
+                <Keyboard size={18} />
+                <div><kbd>⌥</kbd><span>+</span><kbd>Space</kbd></div>
+                <small>Hold to dictate</small>
+              </div>
+            </section>
 
-          <div className="settingsGrid">
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.launch_at_login}
-                onChange={(event) =>
-                  invoke<AppSnapshot>("set_launch_at_login", { enabled: event.target.checked })
-                    .then((snapshot) => {
-                      setSettings(snapshot.settings);
-                      setPermissions(snapshot.permissions);
-                    })
-                    .then(refreshDiagnostics)
-                }
+            {!permissions.accessibility && (
+              <button className="permissionBanner" onClick={() => invoke("open_permission_settings")}>
+                <ShieldCheck size={19} />
+                <span><strong>Enable Accessibility</strong>Insert text directly into every app.</span>
+                <span className="bannerAction">Open Settings</span>
+              </button>
+            )}
+
+            <section className="settingsSection">
+              <div className="sectionHeading">
+                <h2>Preferences</h2>
+                <p>Keep the everyday experience quiet and automatic.</p>
+              </div>
+              <div className="preferenceList">
+                <label className="preferenceRow">
+                  <div className="preferenceIcon"><Power size={18} /></div>
+                  <span><strong>Launch at login</strong><small>Always have the shortcut ready.</small></span>
+                  <input
+                    className="switch"
+                    type="checkbox"
+                    checked={settings.launch_at_login}
+                    onChange={(event) =>
+                      invoke<AppSnapshot>("set_launch_at_login", { enabled: event.target.checked })
+                        .then((snapshot) => {
+                          setSettings(snapshot.settings);
+                          setPermissions(snapshot.permissions);
+                        })
+                        .then(refreshDiagnostics)
+                    }
+                  />
+                </label>
+
+                <label className="preferenceRow">
+                  <div className="preferenceIcon"><FileText size={18} /></div>
+                  <span><strong>Save transcript history</strong><small>Off by default. Stored only on this Mac.</small></span>
+                  <input
+                    className="switch"
+                    type="checkbox"
+                    checked={settings.transcript_logging}
+                    onChange={(event) =>
+                      invoke<AppSnapshot>("set_transcript_logging", { enabled: event.target.checked })
+                        .then((snapshot) => {
+                          setSettings(snapshot.settings);
+                          setPermissions(snapshot.permissions);
+                        })
+                        .then(refreshDiagnostics)
+                    }
+                  />
+                </label>
+
+                {settings.transcript_logging && (
+                  <label className="preferenceRow retentionRow">
+                    <span><strong>Delete history after</strong><small>Choose how long local transcripts are kept.</small></span>
+                    <div className="numberControl">
+                      <input
+                        type="number"
+                        min={1}
+                        max={3650}
+                        value={settings.log_retention_days}
+                        onChange={(event) =>
+                          invoke<AppSnapshot>("set_log_retention_days", {
+                            days: Number(event.target.value),
+                          })
+                            .then((snapshot) => {
+                              setSettings(snapshot.settings);
+                              setPermissions(snapshot.permissions);
+                            })
+                            .then(refreshDiagnostics)
+                        }
+                      />
+                      <span>days</span>
+                    </div>
+                  </label>
+                )}
+              </div>
+            </section>
+
+            <section className="tryCard">
+              <div className="testHeader">
+                <Mic size={18} />
+                <div><h2>Try LocalFlow</h2><p>Focus the field and hold Option + Space.</p></div>
+              </div>
+              <textarea
+                value={testText}
+                onChange={(event) => setTestText(event.target.value)}
+                placeholder="Start speaking…"
               />
-              <Power size={18} />
-              <span>Launch at login</span>
-            </label>
+            </section>
 
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.transcript_logging}
-                onChange={(event) =>
-                  invoke<AppSnapshot>("set_transcript_logging", { enabled: event.target.checked })
-                    .then((snapshot) => {
-                      setSettings(snapshot.settings);
-                      setPermissions(snapshot.permissions);
-                    })
-                    .then(refreshDiagnostics)
-                }
-              />
-              <FileText size={18} />
-              <span>Log transcripts locally</span>
-            </label>
-
-            <label className="numberRow">
-              <span>Retention days</span>
-              <input
-                type="number"
-                min={1}
-                max={3650}
-                value={settings.log_retention_days}
-                onChange={(event) =>
-                  invoke<AppSnapshot>("set_log_retention_days", {
-                    days: Number(event.target.value),
-                  })
-                    .then((snapshot) => {
-                      setSettings(snapshot.settings);
-                      setPermissions(snapshot.permissions);
-                    })
-                    .then(refreshDiagnostics)
-                }
-              />
-            </label>
+            <details className="advancedPanel">
+              <summary><Settings size={17} /><span><strong>Diagnostics</strong><small>Model status, paths, and logs</small></span></summary>
+              <div className="statusGrid">
+                <Pill ok={permissions.accessibility}>Accessibility</Pill>
+                <Pill ok={Boolean(data?.worker_exists)}>Worker</Pill>
+                <Pill ok={Boolean(data?.model_exists)}>Model</Pill>
+              </div>
+              <div className="paths">
+                <code>{data?.python_path || "Loading Python path..."}</code>
+                <code>{data?.model_path || "Loading model path..."}</code>
+                <code>{data?.log_path || "Loading log path..."}</code>
+              </div>
+              <div className="logColumns">
+                <div><h2>App Log</h2><pre>{data?.logs || "No log lines yet."}</pre></div>
+                <div><h2>Transcript Log</h2><pre>{data?.transcript_logs || "Transcript logging is empty or off."}</pre></div>
+              </div>
+              <button className="secondaryButton" onClick={refreshDiagnostics}>Refresh diagnostics</button>
+            </details>
           </div>
-
-          <div className="paths">
-            <code>{data?.python_path || "Loading Python path..."}</code>
-            <code>{data?.model_path || "Loading model path..."}</code>
-            <code>{data?.log_path || "Loading log path..."}</code>
-          </div>
-
-          <div className="logColumns">
-            <div>
-              <h2>App Log</h2>
-              <pre>{data?.logs || "No log lines yet."}</pre>
-            </div>
-            <div>
-              <h2>Transcript Log</h2>
-              <pre>{data?.transcript_logs || "Transcript logging is empty or off."}</pre>
-            </div>
-          </div>
-
-          <footer className="panelFooter">
-            <button className="secondaryButton" onClick={() => invoke("open_permission_settings")}>
-              Accessibility
-            </button>
-            <button className="primaryButton" onClick={refreshDiagnostics}>
-              Refresh
-            </button>
-          </footer>
         </section>
       </main>
     );
   }
 
-  const showPermissionActions = status.state === "permission_needed" || !permissions.accessibility;
+  const showSettingsAction = ["idle", "copied", "error", "permission_needed"].includes(status.state);
+  const isCompact = status.state === "idle";
 
   return (
-    <main className={`shell ${status.state}`}>
-      <section className="bubble" aria-live="polite">
-        <div className="indicator" aria-hidden="true">
-          <span className="pulse" />
+    <main className={`shell ${status.state} ${isCompact ? "compact" : "expanded"}`}>
+      <section className="flowPill" aria-live="polite" onMouseDown={startDragging}>
+        <div
+          className="flowOrb"
+          aria-hidden="true"
+          style={status.state === "recording" ? { transform: `scale(${1 + audioLevel * 0.16})` } : undefined}
+        >
+          {status.state === "recording" && <span className="orbPulse" />}
+          {isCompact && !permissions.accessibility && <span className="permissionDot" />}
           {statusIcon(status.state)}
         </div>
-        <div className="content">
-          <div className="meta">
-            <span>{labelForState(status.state)}</span>
-            <span className="hotkey">Option Space</span>
+        <div className="flowContent">
+          <div className="flowHeadline">
+            <span>{status.state === "idle" ? "LocalFlow" : labelForState(status.state)}</span>
+            {status.state === "recording" && <i className="liveDot" />}
           </div>
-          <div className="transcript">{primaryText}</div>
+          {status.state === "recording" ? (
+            <div className="recordingBody">
+              <div className="waveform" aria-label="Microphone level">
+                {analyzerShape.map((shape, index) => {
+                  const level = Math.max(0.18, Math.min(1, 0.18 + audioLevel * 2.4 * shape));
+                  return (
+                    <span
+                      className="waveBar"
+                      key={index}
+                      style={{ transform: `scaleY(${level})`, opacity: 0.45 + level * 0.55 }}
+                    />
+                  );
+                })}
+              </div>
+              <span className="liveWords">{partial.trim() || "Speak naturally…"}</span>
+            </div>
+          ) : status.state === "transcribing" || status.state === "inserting" ? (
+            <div className="processingLine">
+              <span />
+              <span />
+              <span />
+              <em>{primaryText}</em>
+            </div>
+          ) : (
+            <div className="flowMessage">
+              {isCompact
+                ? permissions.accessibility
+                  ? "Hold ⌥ Space"
+                  : "Permission needed"
+                : primaryText}
+            </div>
+          )}
         </div>
-        {showPermissionActions && (
+        {status.state === "recording" && <span className="releaseHint">Release</span>}
+        {showSettingsAction && (
           <button
-            className="iconButton"
-            title="Open macOS privacy settings"
-            onClick={() => invoke("open_permission_settings")}
+            className="pillIconButton"
+            title="Open LocalFlow settings"
+            onClick={() => invoke("open_diagnostics")}
           >
             <Settings size={17} />
           </button>
@@ -410,7 +564,7 @@ function App() {
         {(status.state === "copied" || status.state === "error" || status.state === "permission_needed") &&
           partial && (
             <button
-              className="iconButton"
+              className="pillCopyButton"
               title="Copy transcript"
               onClick={() => invoke("copy_text", { text: partial })}
             >

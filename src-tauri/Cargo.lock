@@ -1968,6 +1968,7 @@ dependencies = [
  "cpal",
  "global-hotkey",
  "hound",
+ "objc2-app-kit",
  "serde",
  "serde_json",
  "tauri",
