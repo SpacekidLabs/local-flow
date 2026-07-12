@@ -1,36 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="LocalFlow">
-  <defs>
-    <linearGradient id="surface" x1="170" y1="126" x2="860" y2="914" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#B69AFF"/>
-      <stop offset="0.46" stop-color="#8067F2"/>
-      <stop offset="1" stop-color="#4F36C8"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="translate(276 224) rotate(45) scale(688)" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="0.55" stop-color="#C5B5FF" stop-opacity="0.1"/>
-      <stop offset="1" stop-color="#30199E" stop-opacity="0.18"/>
-    </radialGradient>
-    <linearGradient id="rim" x1="214" y1="130" x2="798" y2="922" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.08"/>
-      <stop offset="1" stop-color="#2B177F" stop-opacity="0.28"/>
-    </linearGradient>
-    <clipPath id="squircle">
-      <rect x="64" y="64" width="896" height="896" rx="224"/>
-    </clipPath>
-  </defs>
-
-  <g clip-path="url(#squircle)">
-    <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#surface)"/>
-    <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#glow)"/>
-    <path d="M-4 793C180 643 330 628 512 705C694 782 841 763 1028 581V1028H-4V793Z" fill="#351DAD" fill-opacity="0.2"/>
-    <path d="M40 360C228 205 408 165 596 216C741 255 868 242 1004 149" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="30" stroke-linecap="round"/>
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="#1B1B19"/>
+  <rect x="66" y="66" width="892" height="892" rx="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="4"/>
+  <g transform="translate(128 128) scale(32)" fill="#F2F1ED">
+    <rect x="4" y="3" width="3" height="18" rx="1.5"/>
+    <rect x="4" y="18" width="16" height="3" rx="1.5"/>
+    <rect x="10" y="3" width="10" height="3" rx="1.5"/>
+    <rect x="10" y="9.5" width="7.5" height="3" rx="1.5"/>
   </g>
-
-  <rect x="66" y="66" width="892" height="892" rx="222" fill="none" stroke="url(#rim)" stroke-width="4"/>
-
-  <path d="M451 275C461 410 537 486 672 496C537 506 461 582 451 717C441 582 365 506 230 496C365 486 441 410 451 275Z" fill="#FFFFFF"/>
-  <path d="M698 198C703 271 743 311 816 316C743 321 703 361 698 434C693 361 653 321 580 316C653 311 693 271 698 198Z" fill="#FFFFFF"/>
-  <path d="M736 596C739 642 764 667 810 670C764 673 739 698 736 744C733 698 708 673 662 670C708 667 733 642 736 596Z" fill="#FFFFFF" fill-opacity="0.9"/>
 </svg>

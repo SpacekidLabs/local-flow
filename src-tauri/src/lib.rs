@@ -28,8 +28,8 @@ use tauri::{
 
 const BUBBLE_COMPACT_WIDTH: f64 = 44.0;
 const BUBBLE_COMPACT_HEIGHT: f64 = 28.0;
-const BUBBLE_EXPANDED_WIDTH: f64 = 420.0;
-const BUBBLE_EXPANDED_HEIGHT: f64 = 96.0;
+const BUBBLE_EXPANDED_WIDTH: f64 = 380.0;
+const BUBBLE_EXPANDED_HEIGHT: f64 = 72.0;
 const FIRST_PARTIAL_DELAY: Duration = Duration::from_millis(1150);
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(1400);
 const PARTIAL_WINDOW_SECONDS: usize = 12;
@@ -774,7 +774,16 @@ fn handle_worker_message(
             debug_log(&format!("final text chars={}", text.chars().count()));
             if text.trim().is_empty() {
                 if in_app_test {
-                    show_activity_window(app);
+                    let _ = app.emit_to(
+                        "settings",
+                        "localflow://test-error",
+                        TranscriptPayload {
+                            text:
+                                "No speech detected. Hold the shortcut until you finish speaking."
+                                    .to_string(),
+                        },
+                    );
+                    return;
                 }
                 emit_status(app, "error", Some("No speech detected."), None);
                 return;
@@ -850,21 +859,22 @@ fn handle_worker_message(
                 return;
             }
 
+            let error_message = message
+                .message
+                .as_deref()
+                .unwrap_or("Could not transcribe that recording. Try again.");
             if in_app_test {
-                show_activity_window(app);
+                let _ = app.emit_to(
+                    "settings",
+                    "localflow://test-error",
+                    TranscriptPayload {
+                        text: error_message.to_string(),
+                    },
+                );
+                return;
             }
 
-            emit_status(
-                app,
-                "error",
-                Some(
-                    message
-                        .message
-                        .as_deref()
-                        .unwrap_or("Transcription failed."),
-                ),
-                None,
-            );
+            emit_status(app, "error", Some(error_message), None);
         }
         _ => {}
     }
@@ -1217,7 +1227,7 @@ fn show_panel(app: &tauri::AppHandle, view: &str) {
     if let Some(window) = app.get_webview_window("settings") {
         let _ = app.emit_to("settings", "localflow://view", view);
         let _ = window.set_size(Size::Logical(LogicalSize {
-            width: 760.0,
+            width: 820.0,
             height: 680.0,
         }));
         let _ = window.set_focusable(true);
