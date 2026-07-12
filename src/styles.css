@@ -52,6 +52,66 @@ summary:focus-visible {
   padding: 8px;
 }
 
+.compact.shell {
+  padding: 0;
+}
+
+.idlePill {
+  width: 36px;
+  height: 20px;
+  min-height: 0;
+  position: relative;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.idlePill::before {
+  content: "";
+  width: 22px;
+  height: 7px;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(35, 32, 41, 0.82);
+  box-shadow: 0 3px 9px rgba(8, 6, 15, 0.2);
+  opacity: 0.42;
+  transform: translate(-50%, -50%);
+  transition:
+    width 140ms ease,
+    opacity 140ms ease,
+    background 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.idlePill:hover::before,
+.idlePill:focus-visible::before {
+  width: 30px;
+  background: rgba(39, 35, 47, 0.94);
+  box-shadow: 0 4px 12px rgba(8, 6, 15, 0.3);
+  opacity: 0.82;
+}
+
+.idlePill:active::before {
+  width: 26px;
+  opacity: 1;
+}
+
+.idlePill.needsPermission::after {
+  content: "";
+  width: 4px;
+  height: 4px;
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  border-radius: 50%;
+  background: #e9ad44;
+  box-shadow: 0 0 0 2px rgba(233, 173, 68, 0.12);
+}
+
 .flowPill {
   width: 100%;
   min-height: 70px;
@@ -83,41 +143,6 @@ summary:focus-visible {
 
 .flowPill:active {
   cursor: grabbing;
-}
-
-.compact .flowPill {
-  min-height: 52px;
-  grid-template-columns: 36px minmax(0, 1fr) auto;
-  gap: 8px;
-  padding: 7px 9px;
-}
-
-.compact .flowOrb {
-  width: 36px;
-  height: 36px;
-}
-
-.compact .flowOrb svg {
-  width: 15px;
-  height: 15px;
-}
-
-.compact .flowHeadline {
-  font-size: 12px;
-}
-
-.compact .flowMessage {
-  font-size: 10px;
-}
-
-.compact .pillIconButton {
-  width: 28px;
-  height: 28px;
-}
-
-.compact .pillIconButton svg {
-  width: 14px;
-  height: 14px;
 }
 
 .recording .flowPill {
@@ -770,6 +795,144 @@ textarea:focus,
   margin-bottom: 9px;
 }
 
+.historyHeading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.historyPrivacy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 5px 8px;
+  border-radius: 999px;
+  color: #73697b;
+  background: #ebe7ee;
+  font-size: 9.5px;
+  font-weight: 680;
+}
+
+.historyCard {
+  overflow: hidden;
+  border: 1px solid rgba(52, 47, 67, 0.09);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.historyList {
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.historyRow {
+  width: 100%;
+  min-height: 58px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 20px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 13px;
+  color: #39333e;
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.historyRow + .historyRow {
+  border-top: 1px solid rgba(52, 47, 67, 0.07);
+}
+
+.historyRow:hover {
+  background: rgba(244, 240, 249, 0.82);
+}
+
+.historyRow:active {
+  background: rgba(237, 231, 246, 0.9);
+}
+
+.historyText {
+  min-width: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.42;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.historyTime {
+  color: #938c98;
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.historyRow > svg {
+  color: #8a7b9e;
+  opacity: 0;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.historyRow:hover > svg,
+.historyRow:focus-visible > svg {
+  opacity: 1;
+}
+
+.historyRow:active > svg {
+  transform: scale(0.88);
+}
+
+.historyEmpty {
+  min-height: 86px;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 11px;
+  padding: 14px;
+  color: #746d79;
+}
+
+.historyEmpty.compactEmpty {
+  display: flex;
+  justify-content: center;
+  min-height: 70px;
+  font-size: 11px;
+}
+
+.historyEmptyIcon {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  color: #7660a8;
+  background: #eee9f5;
+}
+
+.historyEmpty > span {
+  display: grid;
+  gap: 2px;
+}
+
+.historyEmpty strong {
+  color: #4b454f;
+  font-size: 11.5px;
+}
+
+.historyEmpty small {
+  color: #918995;
+  font-size: 10px;
+}
+
+.historyEmpty .secondaryButton {
+  min-height: 30px;
+  white-space: nowrap;
+}
+
 .preferenceList {
   overflow: hidden;
   border: 1px solid rgba(52, 47, 67, 0.09);
@@ -831,6 +994,64 @@ textarea:focus,
 .vocabularyInput:focus {
   border-color: rgba(104, 86, 131, 0.42);
   box-shadow: 0 0 0 3px rgba(104, 86, 131, 0.08);
+}
+
+.adaptiveRow {
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  cursor: default;
+}
+
+.learnedTerms {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 3px 0 2px;
+}
+
+.learnedTermsEmpty {
+  color: #99919c;
+  font-size: 10px;
+}
+
+.learnedTerm {
+  min-height: 27px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px 4px 9px;
+  border: 1px solid rgba(105, 84, 139, 0.11);
+  border-radius: 999px;
+  color: #574b65;
+  background: #f0ebf6;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.learnedTerm:hover {
+  border-color: rgba(105, 84, 139, 0.2);
+  background: #e9e1f2;
+}
+
+.learnedTerm:active {
+  transform: scale(0.96);
+}
+
+.learnedTerm > span {
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.learnedTerm small {
+  color: #8e8299;
+  font-size: 8.5px;
+}
+
+.learnedTerm i {
+  color: #908498;
+  font-size: 13px;
+  font-style: normal;
+  line-height: 1;
 }
 
 .numberControl {
@@ -974,7 +1195,7 @@ code {
 
 .logColumns {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 9px;
   margin: 11px 0;
 }

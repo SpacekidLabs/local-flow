@@ -1,10 +1,12 @@
+mod adaptive;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -24,8 +26,8 @@ use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size,
 };
 
-const BUBBLE_COMPACT_WIDTH: f64 = 220.0;
-const BUBBLE_COMPACT_HEIGHT: f64 = 68.0;
+const BUBBLE_COMPACT_WIDTH: f64 = 44.0;
+const BUBBLE_COMPACT_HEIGHT: f64 = 28.0;
 const BUBBLE_EXPANDED_WIDTH: f64 = 420.0;
 const BUBBLE_EXPANDED_HEIGHT: f64 = 96.0;
 const FIRST_PARTIAL_DELAY: Duration = Duration::from_millis(1150);
@@ -43,6 +45,12 @@ struct StatusPayload {
 
 #[derive(Debug, Clone, Serialize)]
 struct TranscriptPayload {
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TranscriptHistoryEntry {
+    timestamp: u64,
     text: String,
 }
 
@@ -66,6 +74,7 @@ struct AppSettings {
     transcript_logging: bool,
     log_retention_days: u32,
     dictation_hotwords: String,
+    adaptive_learning_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -76,6 +85,7 @@ impl Default for AppSettings {
             transcript_logging: false,
             log_retention_days: 30,
             dictation_hotwords: String::new(),
+            adaptive_learning_enabled: true,
         }
     }
 }
@@ -120,14 +130,16 @@ struct WorkerResponseState {
     latest_partial_sequence: Option<u64>,
     partials_stale: bool,
     final_handled: bool,
+    in_app_test: bool,
 }
 
 impl WorkerResponseState {
-    fn begin_recording(&mut self, recording_id: u64) {
+    fn begin_recording(&mut self, recording_id: u64, in_app_test: bool) {
         self.recording_id = Some(recording_id);
         self.latest_partial_sequence = None;
         self.partials_stale = false;
         self.final_handled = false;
+        self.in_app_test = in_app_test;
     }
 
     fn note_partial_sent(&mut self, recording_id: u64, sequence: u64) {
@@ -151,14 +163,14 @@ impl WorkerResponseState {
             && sequence == self.latest_partial_sequence
     }
 
-    fn take_final(&mut self, recording_id: Option<u64>) -> bool {
+    fn take_final(&mut self, recording_id: Option<u64>) -> Option<bool> {
         if recording_id.is_none() || recording_id != self.recording_id || self.final_handled {
-            return false;
+            return None;
         }
 
         self.partials_stale = true;
         self.final_handled = true;
-        true
+        Some(self.in_app_test)
     }
 
     fn accepts_error(&self, recording_id: Option<u64>, sequence: Option<u64>) -> bool {
@@ -178,6 +190,10 @@ impl WorkerResponseState {
             },
         }
     }
+
+    fn is_in_app_test(&self) -> bool {
+        self.in_app_test && !self.final_handled
+    }
 }
 
 type SharedWorkerResponseState = Arc<Mutex<WorkerResponseState>>;
@@ -187,6 +203,7 @@ struct RecordingSession {
     sample_rate: u32,
     samples: Arc<Mutex<Vec<f32>>>,
     hotwords: String,
+    in_app_test: bool,
     _stream: cpal::Stream,
 }
 
@@ -204,6 +221,8 @@ struct LocalFlow {
     _worker: Worker,
     audio_tx: Sender<AudioCommand>,
     current_recording_id: AtomicU64,
+    correction_generation: Arc<AtomicU64>,
+    test_field_active: AtomicBool,
 }
 
 struct TrayState {
@@ -212,8 +231,14 @@ struct TrayState {
 }
 
 enum AudioCommand {
-    Start { app: tauri::AppHandle, id: u64 },
-    Stop { app: tauri::AppHandle },
+    Start {
+        app: tauri::AppHandle,
+        id: u64,
+        in_app_test: bool,
+    },
+    Stop {
+        app: tauri::AppHandle,
+    },
 }
 
 impl LocalFlow {
@@ -228,19 +253,33 @@ impl LocalFlow {
             _worker: worker,
             audio_tx,
             current_recording_id: AtomicU64::new(1),
+            correction_generation: Arc::new(AtomicU64::new(0)),
+            test_field_active: AtomicBool::new(false),
         })
     }
 
     fn start_recording(self: &Arc<Self>, app: tauri::AppHandle) -> Result<(), String> {
         let id = self.current_recording_id.fetch_add(1, Ordering::SeqCst);
-        debug_log(&format!("start_recording id={id}"));
+        let in_app_test = self.test_field_active.load(Ordering::SeqCst);
+        self.correction_generation.fetch_add(1, Ordering::SeqCst);
+        debug_log(&format!(
+            "start_recording id={id} in_app_test={in_app_test}"
+        ));
         // Show feedback before cpal opens the microphone. Opening an input stream can take
         // long enough that a hold-to-talk overlay otherwise feels like it never appeared.
-        show_activity_window(&app);
+        if !in_app_test {
+            show_activity_window(&app);
+        }
         let _ = app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
-        emit_status(&app, "recording", Some("Listening..."), None);
+        if !in_app_test {
+            emit_status(&app, "recording", Some("Listening..."), None);
+        }
         self.audio_tx
-            .send(AudioCommand::Start { app, id })
+            .send(AudioCommand::Start {
+                app,
+                id,
+                in_app_test,
+            })
             .map_err(|_| "Audio recorder thread is unavailable.".to_string())
     }
 
@@ -418,13 +457,19 @@ fn spawn_audio_thread(
 
         loop {
             match rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(AudioCommand::Start { app, id }) => {
-                    debug_log(&format!("audio thread start id={id}"));
+                Ok(AudioCommand::Start {
+                    app,
+                    id,
+                    in_app_test,
+                }) => {
+                    debug_log(&format!(
+                        "audio thread start id={id} in_app_test={in_app_test}"
+                    ));
                     if session.is_some() {
                         debug_log("audio thread ignored start because a session is active");
                         continue;
                     }
-                    match create_recording_session(id, &app) {
+                    match create_recording_session(id, &app, in_app_test) {
                         Ok(new_session) => {
                             debug_log(&format!(
                                 "recording session started id={} sample_rate={}",
@@ -433,9 +478,11 @@ fn spawn_audio_thread(
                             response_state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .begin_recording(new_session.id);
-                            show_activity_window(&app);
-                            emit_status(&app, "recording", Some("Listening locally..."), None);
+                                .begin_recording(new_session.id, new_session.in_app_test);
+                            if !new_session.in_app_test {
+                                show_activity_window(&app);
+                                emit_status(&app, "recording", Some("Listening locally..."), None);
+                            }
                             last_partial = Instant::now();
                             partial_seq = 0;
                             session = Some(new_session);
@@ -479,7 +526,11 @@ fn spawn_audio_thread(
     });
 }
 
-fn create_recording_session(id: u64, app: &tauri::AppHandle) -> Result<RecordingSession, String> {
+fn create_recording_session(
+    id: u64,
+    app: &tauri::AppHandle,
+    in_app_test: bool,
+) -> Result<RecordingSession, String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -554,7 +605,8 @@ fn create_recording_session(id: u64, app: &tauri::AppHandle) -> Result<Recording
         id,
         sample_rate,
         samples,
-        hotwords: load_settings(app).dictation_hotwords,
+        hotwords: recording_hotwords(app),
+        in_app_test,
         _stream: stream,
     })
 }
@@ -649,9 +701,13 @@ fn finalize_recording(
         return;
     }
 
-    show_activity_window(app);
+    if !session.in_app_test {
+        show_activity_window(app);
+    }
     debug_log(&format!("final wav written {}", path.display()));
-    emit_status(app, "transcribing", Some("Finishing locally..."), None);
+    if !session.in_app_test {
+        emit_status(app, "transcribing", Some("Finishing locally..."), None);
+    }
     if let Err(err) = worker.send(
         "final",
         session.id,
@@ -677,15 +733,23 @@ fn handle_worker_message(
     match message.message_type.as_str() {
         "ready" => emit_status(app, "idle", Some("Hold Option + Space"), None),
         "partial" => {
-            let fresh = response_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .accepts_partial(message.recording_id, message.sequence);
+            let (fresh, in_app_test) = {
+                let state = response_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    state.accepts_partial(message.recording_id, message.sequence),
+                    state.is_in_app_test(),
+                )
+            };
             if !fresh {
                 debug_log(&format!(
                     "ignored stale partial id={:?} seq={:?}",
                     message.recording_id, message.sequence
                 ));
+                return;
+            }
+            if in_app_test {
                 return;
             }
 
@@ -694,21 +758,24 @@ fn handle_worker_message(
             let _ = app.emit("localflow://partial", TranscriptPayload { text });
         }
         "final" => {
-            let fresh = response_state
+            let in_app_test = response_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take_final(message.recording_id);
-            if !fresh {
+            let Some(in_app_test) = in_app_test else {
                 debug_log(&format!(
                     "ignored stale or duplicate final id={:?}",
                     message.recording_id
                 ));
                 return;
-            }
+            };
 
             let text = message.text.unwrap_or_default();
             debug_log(&format!("final text chars={}", text.chars().count()));
             if text.trim().is_empty() {
+                if in_app_test {
+                    show_activity_window(app);
+                }
                 emit_status(app, "error", Some("No speech detected."), None);
                 return;
             }
@@ -718,10 +785,33 @@ fn handle_worker_message(
                 "localflow://final",
                 TranscriptPayload { text: text.clone() },
             );
+            if in_app_test {
+                let _ = app.emit_to(
+                    "settings",
+                    "localflow://test-dictation",
+                    TranscriptPayload { text },
+                );
+                return;
+            }
+
             emit_status(app, "inserting", Some("Pasting transcript..."), Some(&text));
             match insert_text(&text) {
                 Ok(()) => {
                     debug_log("insert_text ok");
+                    let settings = load_settings(app);
+                    if settings.adaptive_learning_enabled {
+                        if let Some(flow) = app.try_state::<Arc<LocalFlow>>() {
+                            let expected_generation =
+                                flow.correction_generation.load(Ordering::SeqCst);
+                            adaptive::schedule_correction_probe(
+                                app.clone(),
+                                adaptive_vocabulary_path(),
+                                text.clone(),
+                                flow.correction_generation.clone(),
+                                expected_generation,
+                            );
+                        }
+                    }
                     emit_status(app, "inserted", Some("Inserted."), Some(&text));
                     schedule_bubble_collapse(app, Duration::from_millis(1200));
                 }
@@ -743,16 +833,25 @@ fn handle_worker_message(
             }
         }
         "error" => {
-            let fresh = response_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .accepts_error(message.recording_id, message.sequence);
+            let (fresh, in_app_test) = {
+                let state = response_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    state.accepts_error(message.recording_id, message.sequence),
+                    state.is_in_app_test(),
+                )
+            };
             if !fresh {
                 debug_log(&format!(
                     "ignored stale worker error id={:?} seq={:?}",
                     message.recording_id, message.sequence
                 ));
                 return;
+            }
+
+            if in_app_test {
+                show_activity_window(app);
             }
 
             emit_status(
@@ -1137,6 +1236,9 @@ fn collapse_bubble(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn close_panel(app: tauri::AppHandle) {
+    if let Some(flow) = app.try_state::<Arc<LocalFlow>>() {
+        flow.test_field_active.store(false, Ordering::SeqCst);
+    }
     if let Some(window) = app.get_webview_window("settings") {
         let _ = window.hide();
     }
@@ -1226,6 +1328,42 @@ fn set_dictation_hotwords(app: tauri::AppHandle, hotwords: String) -> Result<App
 }
 
 #[tauri::command]
+fn set_adaptive_learning(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.adaptive_learning_enabled = enabled;
+    save_settings(&app, &settings)?;
+    if !enabled {
+        if let Some(flow) = app.try_state::<Arc<LocalFlow>>() {
+            flow.correction_generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn read_adaptive_vocabulary() -> adaptive::AdaptiveVocabularySnapshot {
+    adaptive::read_snapshot(&adaptive_vocabulary_path())
+}
+
+#[tauri::command]
+fn remove_learned_term(term: String) -> Result<adaptive::AdaptiveVocabularySnapshot, String> {
+    adaptive::remove_learned_term(&adaptive_vocabulary_path(), &term)
+}
+
+#[tauri::command]
+fn read_transcript_history(limit: usize) -> Vec<TranscriptHistoryEntry> {
+    transcript_history(limit.clamp(1, 100))
+}
+
+#[tauri::command]
+fn set_test_field_active(flow: tauri::State<'_, Arc<LocalFlow>>, active: bool) {
+    flow.test_field_active.store(active, Ordering::SeqCst);
+}
+
+#[tauri::command]
 fn open_onboarding(app: tauri::AppHandle) {
     show_panel(&app, "onboarding");
 }
@@ -1305,6 +1443,10 @@ fn transcript_log_path() -> PathBuf {
     logs_dir().join("transcripts.log")
 }
 
+fn adaptive_vocabulary_path() -> PathBuf {
+    app_support_dir().join("learned-vocabulary.json")
+}
+
 fn settings_path() -> PathBuf {
     app_support_dir().join("settings.json")
 }
@@ -1318,16 +1460,36 @@ fn load_settings(_app: &tauri::AppHandle) -> AppSettings {
 }
 
 fn normalize_hotwords(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches([',', ';', ' '])
-        .chars()
-        .take(MAX_HOTWORDS_CHARS)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    merge_hotword_sources(value, "", MAX_HOTWORDS_CHARS)
+}
+
+fn recording_hotwords(app: &tauri::AppHandle) -> String {
+    let settings = load_settings(app);
+    if !settings.adaptive_learning_enabled {
+        return normalize_hotwords(&settings.dictation_hotwords);
+    }
+    let learned = adaptive::learned_hotwords(&adaptive_vocabulary_path(), MAX_HOTWORDS_CHARS);
+    merge_hotword_sources(&settings.dictation_hotwords, &learned, MAX_HOTWORDS_CHARS)
+}
+
+fn merge_hotword_sources(primary: &str, secondary: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    let mut seen = std::collections::HashSet::new();
+    for source in [primary, secondary] {
+        for raw_term in source.split([',', ';']) {
+            let term = raw_term.split_whitespace().collect::<Vec<_>>().join(" ");
+            if term.is_empty() || !seen.insert(term.to_lowercase()) {
+                continue;
+            }
+            let separator = if output.is_empty() { "" } else { ", " };
+            if output.chars().count() + separator.len() + term.chars().count() > max_chars {
+                continue;
+            }
+            output.push_str(separator);
+            output.push_str(&term);
+        }
+    }
+    output
 }
 
 fn save_settings(_app: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
@@ -1409,6 +1571,27 @@ fn tail_file(path: &Path, max_lines: usize) -> String {
             lines.join("\n")
         })
         .unwrap_or_default()
+}
+
+fn transcript_history(limit: usize) -> Vec<TranscriptHistoryEntry> {
+    fs::read_to_string(transcript_log_path())
+        .map(|raw| parse_transcript_history(&raw, limit))
+        .unwrap_or_default()
+}
+
+fn parse_transcript_history(raw: &str, limit: usize) -> Vec<TranscriptHistoryEntry> {
+    raw.lines()
+        .rev()
+        .filter_map(|line| {
+            let (timestamp, text) = line.split_once('\t')?;
+            Some(TranscriptHistoryEntry {
+                timestamp: timestamp.parse().ok()?,
+                text: text.trim().to_string(),
+            })
+        })
+        .filter(|entry| !entry.text.is_empty())
+        .take(limit)
+        .collect()
 }
 
 fn maybe_log_transcript(app: &tauri::AppHandle, text: &str) {
@@ -1610,9 +1793,9 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
             _ => {}
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon).icon_as_template(true);
-    }
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
+        .map_err(|err| format!("Could not decode tray icon: {err}"))?;
+    builder = builder.icon(tray_icon).icon_as_template(true);
 
     let tray = builder
         .build(app)
@@ -1688,11 +1871,16 @@ pub fn run() {
             open_diagnostics,
             open_onboarding,
             open_permission_settings,
+            read_adaptive_vocabulary,
             read_diagnostics,
+            read_transcript_history,
+            remove_learned_term,
+            set_adaptive_learning,
             set_dictation_hotwords,
             set_launch_at_login,
             set_log_retention_days,
-            set_transcript_logging
+            set_test_field_active,
+            set_transcript_logging,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalFlow");
@@ -1724,17 +1912,17 @@ fn debug_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_hotwords, recent_sample_window, AppSettings, WorkerResponseState,
-        MAX_HOTWORDS_CHARS,
+        merge_hotword_sources, normalize_hotwords, parse_transcript_history, recent_sample_window,
+        AppSettings, WorkerResponseState, MAX_HOTWORDS_CHARS,
     };
 
     #[test]
     fn worker_response_freshness_rejects_stale_missing_and_duplicate_results() {
         let mut state = WorkerResponseState::default();
         assert!(!state.accepts_partial(Some(7), Some(1)));
-        assert!(!state.take_final(Some(7)));
+        assert_eq!(state.take_final(Some(7)), None);
 
-        state.begin_recording(7);
+        state.begin_recording(7, false);
         state.note_partial_sent(7, 1);
         assert!(state.accepts_partial(Some(7), Some(1)));
         assert!(!state.accepts_partial(None, Some(1)));
@@ -1750,15 +1938,16 @@ mod tests {
         assert!(!state.accepts_error(Some(7), Some(2)));
         assert!(state.accepts_error(None, None));
 
-        assert!(!state.take_final(None));
-        assert!(!state.take_final(Some(6)));
-        assert!(state.take_final(Some(7)));
-        assert!(!state.take_final(Some(7)));
+        assert_eq!(state.take_final(None), None);
+        assert_eq!(state.take_final(Some(6)), None);
+        assert_eq!(state.take_final(Some(7)), Some(false));
+        assert_eq!(state.take_final(Some(7)), None);
 
-        state.begin_recording(8);
-        assert!(!state.take_final(Some(7)));
+        state.begin_recording(8, true);
+        assert_eq!(state.take_final(Some(7)), None);
         assert!(state.accepts_error(Some(8), None));
         assert!(!state.accepts_error(Some(7), None));
+        assert_eq!(state.take_final(Some(8)), Some(true));
     }
 
     #[test]
@@ -1780,10 +1969,14 @@ mod tests {
             "LocalFlow, UI/UX, GitHub"
         );
         assert_eq!(
+            merge_hotword_sources("LocalFlow, UI/UX", "ui/ux, GitHub", 30),
+            "LocalFlow, UI/UX, GitHub"
+        );
+        assert!(
             normalize_hotwords(&"x".repeat(MAX_HOTWORDS_CHARS + 40))
                 .chars()
-                .count(),
-            MAX_HOTWORDS_CHARS
+                .count()
+                <= MAX_HOTWORDS_CHARS
         );
     }
 
@@ -1803,5 +1996,18 @@ mod tests {
         assert!(settings.launch_at_login);
         assert_eq!(settings.log_retention_days, 14);
         assert!(settings.dictation_hotwords.is_empty());
+        assert!(settings.adaptive_learning_enabled);
+    }
+
+    #[test]
+    fn transcript_history_is_structured_newest_first() {
+        let entries = parse_transcript_history(
+            "100\tFirst dictation\ninvalid\n200\tSecond dictation\n300\t\n",
+            2,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].timestamp, 200);
+        assert_eq!(entries[0].text, "Second dictation");
+        assert_eq!(entries[1].timestamp, 100);
     }
 }

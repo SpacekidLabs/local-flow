@@ -78,12 +78,32 @@ class TranscriberTests(unittest.TestCase):
         combined = transcriber.combine_hotwords(
             " LocalFlow\nCTranslate2\x00 ", " OpenAI\tGitHub "
         )
-        self.assertEqual(combined, "LocalFlow CTranslate2, OpenAI GitHub")
+        self.assertEqual(combined, "OpenAI GitHub, LocalFlow CTranslate2")
         self.assertLessEqual(
             len(transcriber.combine_hotwords("a" * 1000, "b" * 1000) or ""),
             transcriber.MAX_HOTWORDS_CHARS,
         )
         self.assertIsNone(transcriber.combine_hotwords(None, "  \n "))
+
+    def test_single_hotword_source_can_use_the_full_budget(self) -> None:
+        environment = "e" * transcriber.MAX_HOTWORDS_CHARS
+        command = "c" * transcriber.MAX_HOTWORDS_CHARS
+
+        self.assertEqual(transcriber.combine_hotwords(environment, None), environment)
+        self.assertEqual(transcriber.combine_hotwords(None, command), command)
+
+    def test_hotword_merge_prioritizes_manual_terms_without_splitting(self) -> None:
+        primary_manual_term = "m" * 490
+        excluded_manual_term = "second-manual-term"
+        environment_term = "env"
+
+        combined = transcriber.combine_hotwords(
+            environment_term,
+            f"{primary_manual_term}, {excluded_manual_term}",
+        )
+
+        self.assertEqual(combined, f"{primary_manual_term}, {environment_term}")
+        self.assertNotIn(excluded_manual_term, combined)
 
     def test_vocabulary_restores_exact_spelling_without_inserting_terms(self) -> None:
         self.assertEqual(
@@ -217,7 +237,7 @@ class TranscriberTests(unittest.TestCase):
             self.assertIn("queue_ms", reply)
             self.assertIn("decode_ms", reply)
             self.assertEqual(reply["speech_seconds"], 2.25)
-            self.assertEqual(model.calls[0][1]["hotwords"], "LocalFlow, OpenAI")
+            self.assertEqual(model.calls[0][1]["hotwords"], "OpenAI, LocalFlow")
 
     def test_audio_is_deleted_in_finally_after_decoder_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

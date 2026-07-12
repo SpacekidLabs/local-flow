@@ -96,35 +96,54 @@ def cleanup(text: str, final: bool | None = None) -> str:
     return normalize_spacing(text)
 
 
-def sanitize_hotwords(value: Any, limit: int = MAX_HOTWORDS_CHARS) -> str | None:
-    """Return a printable, single-line, bounded hint string."""
+def _hotword_terms(value: Any) -> list[str]:
+    """Return normalized comma-delimited terms without applying a budget."""
 
     if not isinstance(value, str):
-        return None
+        return []
     printable = "".join(char if char.isprintable() else " " for char in value)
-    normalized = " ".join(printable.split()).strip(" ,")
+    normalized = " ".join(printable.split()).strip(" ,;")
     if not normalized:
-        return None
-    return normalized[:limit].rstrip()
+        return []
+    return [term.strip() for term in re.split(r"[,;]+", normalized) if term.strip()]
+
+
+def _fit_hotword_terms(terms: list[str], limit: int) -> str | None:
+    """Fit complete terms within ``limit``, preserving first-source priority."""
+
+    selected: list[str] = []
+    seen: set[str] = set()
+    used = 0
+    for term in terms:
+        key = term.casefold()
+        if key in seen:
+            continue
+        separator_length = 2 if selected else 0
+        if used + separator_length + len(term) > limit:
+            continue
+        selected.append(term)
+        seen.add(key)
+        used += separator_length + len(term)
+    return ", ".join(selected) or None
+
+
+def sanitize_hotwords(value: Any, limit: int = MAX_HOTWORDS_CHARS) -> str | None:
+    """Return printable, single-line hints without truncating a term."""
+
+    return _fit_hotword_terms(_hotword_terms(value), max(0, limit))
 
 
 ENV_HOTWORDS = sanitize_hotwords(os.environ.get("LOCALFLOW_HOTWORDS"))
 
 
 def combine_hotwords(environment: Any, command: Any) -> str | None:
-    """Combine process-wide and per-command vocabulary without built-in bias."""
+    """Combine hints within one budget, prioritizing command vocabulary."""
 
-    # Bound each source so one cannot completely crowd the other out.
-    per_source_limit = MAX_HOTWORDS_CHARS // 2 - 1
-    parts = [
-        part
-        for part in (
-            sanitize_hotwords(environment, per_source_limit),
-            sanitize_hotwords(command, per_source_limit),
-        )
-        if part
-    ]
-    return sanitize_hotwords(", ".join(parts))
+    # Command hints come from the user's personal vocabulary. Put them first so
+    # process-wide defaults cannot crowd them out, while still using the entire
+    # budget when either source is empty.
+    terms = _hotword_terms(command) + _hotword_terms(environment)
+    return _fit_hotword_terms(terms, MAX_HOTWORDS_CHARS)
 
 
 def apply_vocabulary(text: str, hotwords: str | None) -> str:

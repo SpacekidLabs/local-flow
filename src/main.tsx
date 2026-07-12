@@ -50,6 +50,7 @@ type AppSettings = {
   transcript_logging: boolean;
   log_retention_days: number;
   dictation_hotwords: string;
+  adaptive_learning_enabled: boolean;
 };
 
 type AppSnapshot = {
@@ -69,6 +70,20 @@ type DiagnosticsPayload = AppSnapshot & {
   transcript_logs: string;
 };
 
+type TranscriptHistoryEntry = {
+  timestamp: number;
+  text: string;
+};
+
+type LearnedTerm = {
+  term: string;
+  confirmations: number;
+};
+
+type AdaptiveVocabularyPayload = {
+  learned_terms: LearnedTerm[];
+};
+
 const idlePayload: StatusPayload = {
   state: "idle",
   message: "Hold Option + Space",
@@ -80,6 +95,7 @@ const defaultSettings: AppSettings = {
   transcript_logging: false,
   log_retention_days: 30,
   dictation_hotwords: "",
+  adaptive_learning_enabled: true,
 };
 
 const defaultPermissions: PermissionStatus = {
@@ -122,6 +138,16 @@ function Pill({ ok, children }: { ok: boolean; children: React.ReactNode }) {
   return <span className={`pill ${ok ? "ok" : "warn"}`}>{children}</span>;
 }
 
+function formatHistoryTime(timestamp: number) {
+  const milliseconds = timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(milliseconds));
+}
+
 function App() {
   const surface = new URLSearchParams(window.location.search).get("surface");
   const isOverlayWindow = surface ? surface === "overlay" : getCurrentWindow().label === "main";
@@ -132,6 +158,9 @@ function App() {
   const [permissions, setPermissions] = useState<PermissionStatus>(defaultPermissions);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsPayload | null>(null);
+  const [transcriptHistory, setTranscriptHistory] = useState<TranscriptHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [learnedTerms, setLearnedTerms] = useState<LearnedTerm[]>([]);
   const [testText, setTestText] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
   const [panelRevision, setPanelRevision] = useState(0);
@@ -153,6 +182,44 @@ function App() {
       setPermissions(payload.permissions);
     });
 
+  const refreshHistory = () => {
+    if (isOverlayWindow) return Promise.resolve();
+    setHistoryLoading(true);
+    return invoke<TranscriptHistoryEntry[]>("read_transcript_history", { limit: 30 })
+      .then((entries) => {
+        setTranscriptHistory(
+          [...entries].sort((left, right) => right.timestamp - left.timestamp).slice(0, 30),
+        );
+      })
+      .finally(() => setHistoryLoading(false));
+  };
+
+  const refreshAdaptiveVocabulary = () => {
+    if (isOverlayWindow) return Promise.resolve();
+    return invoke<AdaptiveVocabularyPayload>("read_adaptive_vocabulary").then((payload) => {
+      setLearnedTerms(payload.learned_terms);
+    });
+  };
+
+  const appendTestDictation = (text: string) => {
+    const nextText = text.trim();
+    if (!nextText) return;
+    setTestText((current) => {
+      if (!current || /\s$/.test(current)) return `${current}${nextText}`;
+      return `${current} ${nextText}`;
+    });
+  };
+
+  const setTestFieldActive = (active: boolean) => {
+    invoke("set_test_field_active", { active }).catch(() => undefined);
+  };
+
+  const handleTestFieldKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.altKey && event.code === "Space") {
+      event.preventDefault();
+    }
+  };
+
   useEffect(() => {
     const unlisteners = [
       listen<StatusPayload>("localflow://status", (event) => {
@@ -170,8 +237,14 @@ function App() {
         setPartial(event.payload.text);
       }),
       listen<{ text: string }>("localflow://final", (event) => {
-        if (!isOverlayWindow) return;
-        setPartial(event.payload.text);
+        if (isOverlayWindow) {
+          setPartial(event.payload.text);
+        } else {
+          refreshHistory().catch(() => undefined);
+        }
+      }),
+      listen<{ text: string }>("localflow://test-dictation", (event) => {
+        if (!isOverlayWindow) appendTestDictation(event.payload.text);
       }),
       listen<{ level: number }>("localflow://audio-level", (event) => {
         if (!isOverlayWindow) return;
@@ -184,12 +257,19 @@ function App() {
           setPanelClosing(false);
           setPanelRevision((revision) => revision + 1);
           setView(event.payload);
-          if (event.payload === "diagnostics") refreshDiagnostics().catch(() => undefined);
+          if (event.payload === "diagnostics") {
+            refreshDiagnostics().catch(() => undefined);
+            refreshHistory().catch(() => undefined);
+            refreshAdaptiveVocabulary().catch(() => undefined);
+          }
         }
       }),
       listen<AppSettings>("localflow://settings", (event) => {
         setSettings(event.payload);
         setLaunchAtLogin(event.payload.launch_at_login);
+      }),
+      listen<AdaptiveVocabularyPayload>("localflow://adaptive-vocabulary", (event) => {
+        if (!isOverlayWindow) setLearnedTerms(event.payload.learned_terms);
       }),
     ];
 
@@ -199,8 +279,13 @@ function App() {
         message: "Could not load LocalFlow settings.",
       });
     });
+    if (!isOverlayWindow) {
+      refreshHistory().catch(() => undefined);
+      refreshAdaptiveVocabulary().catch(() => undefined);
+    }
 
     return () => {
+      if (!isOverlayWindow) setTestFieldActive(false);
       unlisteners.forEach((promise) => {
         promise.then((unlisten) => unlisten());
       });
@@ -365,6 +450,9 @@ function App() {
             <textarea
               value={testText}
               onChange={(event) => setTestText(event.target.value)}
+              onFocus={() => setTestFieldActive(true)}
+              onBlur={() => setTestFieldActive(false)}
+              onKeyDown={handleTestFieldKeyDown}
               placeholder="Your words will appear here…"
             />
           </div>
@@ -441,6 +529,66 @@ function App() {
               </button>
             )}
 
+            <section className="settingsSection historySection">
+              <div className="sectionHeading historyHeading">
+                <div>
+                  <h2>Recent dictations</h2>
+                  <p>Your 30 most recent saved transcripts, stored only on this Mac.</p>
+                </div>
+                <span className="historyPrivacy"><LockKeyhole size={13} /> On-device</span>
+              </div>
+              <div className="historyCard">
+                {!settings.transcript_logging ? (
+                  <div className="historyEmpty">
+                    <div className="historyEmptyIcon"><FileText size={19} /></div>
+                    <span>
+                      <strong>History is off</strong>
+                      <small>Turn it on to keep future dictations available here.</small>
+                    </span>
+                    <button
+                      className="secondaryButton"
+                      onClick={() =>
+                        invoke<AppSnapshot>("set_transcript_logging", { enabled: true })
+                          .then((snapshot) => {
+                            setSettings(snapshot.settings);
+                            setPermissions(snapshot.permissions);
+                          })
+                          .then(() => refreshHistory())
+                          .catch(() => undefined)
+                      }
+                    >
+                      Turn on history
+                    </button>
+                  </div>
+                ) : historyLoading ? (
+                  <div className="historyEmpty compactEmpty">Loading recent dictations…</div>
+                ) : transcriptHistory.length === 0 ? (
+                  <div className="historyEmpty">
+                    <div className="historyEmptyIcon"><Mic size={19} /></div>
+                    <span>
+                      <strong>No dictations yet</strong>
+                      <small>Your next saved dictation will appear here automatically.</small>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="historyList">
+                    {transcriptHistory.map((entry, index) => (
+                      <button
+                        className="historyRow"
+                        key={`${entry.timestamp}-${index}`}
+                        title="Copy dictation"
+                        onClick={() => invoke("copy_text", { text: entry.text })}
+                      >
+                        <span className="historyText">{entry.text}</span>
+                        <time className="historyTime">{formatHistoryTime(entry.timestamp)}</time>
+                        <Copy size={14} aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+
             <section className="settingsSection">
               <div className="sectionHeading">
                 <h2>Preferences</h2>
@@ -516,6 +664,53 @@ function App() {
                   />
                 </label>
 
+                <div className="preferenceRow adaptiveRow">
+                  <div className="preferenceIcon"><Sparkles size={18} /></div>
+                  <span>
+                    <strong>Learn from corrections</strong>
+                    <small>Watches only text LocalFlow just pasted for 20 seconds. Repeated fixes stay on this Mac.</small>
+                  </span>
+                  <input
+                    className="switch"
+                    type="checkbox"
+                    aria-label="Learn from corrections"
+                    checked={settings.adaptive_learning_enabled}
+                    onChange={(event) =>
+                      invoke<AppSnapshot>("set_adaptive_learning", { enabled: event.target.checked })
+                        .then((snapshot) => {
+                          setSettings(snapshot.settings);
+                          setPermissions(snapshot.permissions);
+                        })
+                        .then(() => refreshAdaptiveVocabulary())
+                        .catch(() => undefined)
+                    }
+                  />
+                  <div className="learnedTerms" aria-label="Automatically learned vocabulary">
+                    {learnedTerms.length === 0 ? (
+                      <span className="learnedTermsEmpty">Repeated corrections will appear here.</span>
+                    ) : (
+                      learnedTerms.map((learned) => (
+                        <button
+                          className="learnedTerm"
+                          key={learned.term}
+                          title={`Remove ${learned.term}`}
+                          onClick={() =>
+                            invoke("remove_learned_term", { term: learned.term })
+                              .then(() => refreshAdaptiveVocabulary())
+                              .catch(() => undefined)
+                          }
+                        >
+                          <span>{learned.term}</span>
+                          <small>
+                            {learned.confirmations} {learned.confirmations === 1 ? "fix" : "fixes"}
+                          </small>
+                          <i aria-hidden="true">×</i>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
                 {settings.transcript_logging && (
                   <label className="preferenceRow retentionRow">
                     <span><strong>Delete history after</strong><small>Choose how long local transcripts are kept.</small></span>
@@ -551,6 +746,9 @@ function App() {
               <textarea
                 value={testText}
                 onChange={(event) => setTestText(event.target.value)}
+                onFocus={() => setTestFieldActive(true)}
+                onBlur={() => setTestFieldActive(false)}
+                onKeyDown={handleTestFieldKeyDown}
                 placeholder="Start speaking…"
               />
             </section>
@@ -569,7 +767,6 @@ function App() {
               </div>
               <div className="logColumns">
                 <div><h2>App Log</h2><pre>{data?.logs || "No log lines yet."}</pre></div>
-                <div><h2>Transcript Log</h2><pre>{data?.transcript_logs || "Transcript logging is empty or off."}</pre></div>
               </div>
               <button className="secondaryButton" onClick={refreshDiagnostics}>Refresh diagnostics</button>
             </details>
@@ -579,11 +776,24 @@ function App() {
     );
   }
 
-  const showSettingsAction = ["idle", "copied", "error", "permission_needed"].includes(status.state);
   const isCompact = status.state === "idle";
+  const showSettingsAction = ["copied", "error", "permission_needed"].includes(status.state);
+
+  if (isCompact) {
+    return (
+      <main className="shell compact idle">
+        <button
+          className={`idlePill ${permissions.accessibility ? "" : "needsPermission"}`}
+          title="Open LocalFlow settings"
+          aria-label="Open LocalFlow settings"
+          onClick={() => invoke("open_diagnostics")}
+        />
+      </main>
+    );
+  }
 
   return (
-    <main className={`shell ${status.state} ${isCompact ? "compact" : "expanded"}`}>
+    <main className={`shell ${status.state} expanded`}>
       <section className="flowPill" aria-live="polite" onMouseDown={startDragging}>
         <div
           className="flowOrb"
@@ -591,7 +801,6 @@ function App() {
           style={status.state === "recording" ? { transform: `scale(${1 + audioLevel * 0.16})` } : undefined}
         >
           {status.state === "recording" && <span className="orbPulse" />}
-          {isCompact && !permissions.accessibility && <span className="permissionDot" />}
           {statusIcon(status.state)}
         </div>
         <div className="flowContent">
@@ -624,11 +833,7 @@ function App() {
             </div>
           ) : (
             <div className="flowMessage">
-              {isCompact
-                ? permissions.accessibility
-                  ? "Hold ⌥ Space"
-                  : "Permission needed"
-                : primaryText}
+              {primaryText}
             </div>
           )}
         </div>

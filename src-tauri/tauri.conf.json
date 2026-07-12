@@ -16,8 +16,8 @@
         "label": "main",
         "title": "LocalFlow",
         "url": "index.html?surface=overlay",
-        "width": 220,
-        "height": 68,
+        "width": 44,
+        "height": 28,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
@@ -51,6 +51,13 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
     "resources": ["../worker", "../models/distil-small.en"],
     "macOS": {
       "minimumSystemVersion": "12.0",

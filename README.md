@@ -14,6 +14,15 @@ faster-whisper/CTranslate2 model and all audio is written only to temporary WAV
 files that are deleted after transcription unless `LOCALFLOW_DEBUG_KEEP_AUDIO=1`
 is set.
 
+Adaptive vocabulary is local and deliberately narrow. After a successful paste,
+LocalFlow can watch only the text range it just inserted, plus at most 32
+characters of temporary boundary context, for up to 20 seconds; secure fields
+and unsupported controls are skipped. The first correction stores only the
+corrected term and a salted pair fingerprint as a candidate. After the same
+correction occurs in a second dictation, that term is promoted into the active
+vocabulary. LocalFlow never persists the surrounding document or the original
+mistaken text.
+
 ## Architecture
 
 ```text
@@ -121,6 +130,10 @@ copy to grant Accessibility permission to.
 5. Speak.
 6. Release the hotkey.
 
+While idle, LocalFlow is only a subtle dot-sized pill near the bottom of the
+screen. It expands while recording, transcribing, or showing a result. Click the
+small idle pill to open Settings.
+
 The final cleaned transcript is copied to the clipboard and pasted into the
 currently focused app. If Accessibility permission is missing or paste fails,
 LocalFlow keeps the transcript in the floating bubble and leaves it on the
@@ -135,6 +148,15 @@ Add names, acronyms, and product terms under **Personal vocabulary** in the app
 settings. These hints are sent only to the local worker, and exact spellings are
 restored only when the corresponding words are already present in the decoded
 transcript.
+
+Enable **Learn from corrections** to let repeated fixes become vocabulary hints
+automatically. Learned terms are reviewable and removable in Settings. Transcript
+history is still separately opt-in; when enabled, recent dictations appear in the
+main Settings panel rather than the diagnostics log.
+
+The **Try it here** fields in onboarding and Settings receive their transcript
+directly from LocalFlow, so testing dictation does not move, hide, or paste over
+the LocalFlow window.
 
 ## Permissions
 
