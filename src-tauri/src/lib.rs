@@ -1,12 +1,14 @@
 mod adaptive;
+mod notes;
 
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -31,10 +33,12 @@ const BUBBLE_COMPACT_HEIGHT: f64 = 28.0;
 const BUBBLE_EXPANDED_WIDTH: f64 = 380.0;
 const BUBBLE_EXPANDED_HEIGHT: f64 = 72.0;
 const FIRST_PARTIAL_DELAY: Duration = Duration::from_millis(1150);
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(1400);
-const PARTIAL_WINDOW_SECONDS: usize = 12;
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(2600);
+const PARTIAL_WINDOW_SECONDS: usize = 8;
 const AUDIO_PREALLOCATE_SECONDS: usize = 30;
 const MAX_HOTWORDS_CHARS: usize = 500;
+const MAX_CONTEXT_CHARS: usize = 240;
+static LAST_HISTORY_PRUNE_DAY: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[derive(Debug, Clone, Serialize)]
 struct StatusPayload {
@@ -57,6 +61,32 @@ struct TranscriptHistoryEntry {
 #[derive(Debug, Clone, Serialize)]
 struct AudioLevelPayload {
     level: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NoteDictationPayload {
+    note_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NoteDictationStatePayload {
+    note_id: String,
+    state: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum DictationTarget {
+    #[default]
+    External,
+    TestField,
+    NoteEditor(String),
+}
+
+impl DictationTarget {
+    fn is_in_app(&self) -> bool {
+        !matches!(self, Self::External)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -124,75 +154,104 @@ struct WorkerMessage {
     speech_seconds: Option<f64>,
 }
 
-#[derive(Debug, Default)]
-struct WorkerResponseState {
-    recording_id: Option<u64>,
+#[derive(Debug)]
+struct RecordingResponseState {
     latest_partial_sequence: Option<u64>,
     partials_stale: bool,
-    final_handled: bool,
-    in_app_test: bool,
+    target: DictationTarget,
+}
+
+#[derive(Debug, Default)]
+struct WorkerResponseState {
+    recordings: HashMap<u64, RecordingResponseState>,
+    active_recording_id: Option<u64>,
 }
 
 impl WorkerResponseState {
-    fn begin_recording(&mut self, recording_id: u64, in_app_test: bool) {
-        self.recording_id = Some(recording_id);
-        self.latest_partial_sequence = None;
-        self.partials_stale = false;
-        self.final_handled = false;
-        self.in_app_test = in_app_test;
+    fn begin_recording(&mut self, recording_id: u64, target: DictationTarget) {
+        self.recordings.insert(
+            recording_id,
+            RecordingResponseState {
+                latest_partial_sequence: None,
+                partials_stale: false,
+                target,
+            },
+        );
+        self.active_recording_id = Some(recording_id);
     }
 
     fn note_partial_sent(&mut self, recording_id: u64, sequence: u64) {
-        if self.recording_id == Some(recording_id) && !self.partials_stale {
-            self.latest_partial_sequence = Some(sequence);
+        if let Some(recording) = self.recordings.get_mut(&recording_id) {
+            if !recording.partials_stale {
+                recording.latest_partial_sequence = Some(sequence);
+            }
         }
     }
 
     fn mark_partials_stale(&mut self, recording_id: u64) {
-        if self.recording_id == Some(recording_id) {
-            self.partials_stale = true;
+        if let Some(recording) = self.recordings.get_mut(&recording_id) {
+            recording.partials_stale = true;
         }
     }
 
     fn accepts_partial(&self, recording_id: Option<u64>, sequence: Option<u64>) -> bool {
-        !self.partials_stale
-            && !self.final_handled
-            && recording_id.is_some()
-            && recording_id == self.recording_id
-            && sequence.is_some()
-            && sequence == self.latest_partial_sequence
+        let (Some(recording_id), Some(sequence)) = (recording_id, sequence) else {
+            return false;
+        };
+        self.recordings
+            .get(&recording_id)
+            .map(|recording| {
+                !recording.partials_stale && recording.latest_partial_sequence == Some(sequence)
+            })
+            .unwrap_or(false)
     }
 
-    fn take_final(&mut self, recording_id: Option<u64>) -> Option<bool> {
-        if recording_id.is_none() || recording_id != self.recording_id || self.final_handled {
-            return None;
+    fn take_final(&mut self, recording_id: Option<u64>) -> Option<DictationTarget> {
+        let recording_id = recording_id?;
+        let recording = self.recordings.remove(&recording_id)?;
+        if self.active_recording_id == Some(recording_id) {
+            self.active_recording_id = None;
         }
-
-        self.partials_stale = true;
-        self.final_handled = true;
-        Some(self.in_app_test)
+        Some(recording.target)
     }
 
     fn accepts_error(&self, recording_id: Option<u64>, sequence: Option<u64>) -> bool {
         match recording_id {
             None => true,
-            Some(recording_id) if self.recording_id != Some(recording_id) => false,
-            Some(_) if self.final_handled => false,
-            Some(_) => match (sequence, self.latest_partial_sequence) {
-                (Some(sequence), Some(latest_partial_sequence))
-                    if sequence <= latest_partial_sequence =>
-                {
-                    self.accepts_partial(recording_id, Some(sequence))
+            Some(recording_id) => {
+                let Some(recording) = self.recordings.get(&recording_id) else {
+                    return false;
+                };
+                match (sequence, recording.latest_partial_sequence) {
+                    (Some(sequence), Some(latest_partial_sequence))
+                        if sequence <= latest_partial_sequence =>
+                    {
+                        self.accepts_partial(Some(recording_id), Some(sequence))
+                    }
+                    // Final commands receive a sequence from the worker even though Rust
+                    // only assigns explicit sequence numbers to partial commands.
+                    _ => true,
                 }
-                // Final commands receive a sequence from the worker even though Rust
-                // only assigns explicit sequence numbers to partial commands.
-                _ => true,
-            },
+            }
         }
     }
 
-    fn is_in_app_test(&self) -> bool {
-        self.in_app_test && !self.final_handled
+    fn target_for(&self, recording_id: Option<u64>) -> DictationTarget {
+        recording_id
+            .and_then(|id| self.recordings.get(&id))
+            .or_else(|| {
+                self.active_recording_id
+                    .and_then(|id| self.recordings.get(&id))
+            })
+            .map(|recording| recording.target.clone())
+            .unwrap_or_default()
+    }
+
+    fn discard(&mut self, recording_id: u64) {
+        self.recordings.remove(&recording_id);
+        if self.active_recording_id == Some(recording_id) {
+            self.active_recording_id = None;
+        }
     }
 }
 
@@ -200,10 +259,13 @@ type SharedWorkerResponseState = Arc<Mutex<WorkerResponseState>>;
 
 struct RecordingSession {
     id: u64,
+    app: tauri::AppHandle,
     sample_rate: u32,
     samples: Arc<Mutex<Vec<f32>>>,
+    audio_level: Arc<AtomicU32>,
     hotwords: String,
-    in_app_test: bool,
+    prompt: String,
+    target: DictationTarget,
     _stream: cpal::Stream,
 }
 
@@ -222,7 +284,8 @@ struct LocalFlow {
     audio_tx: Sender<AudioCommand>,
     current_recording_id: AtomicU64,
     correction_generation: Arc<AtomicU64>,
-    test_field_active: AtomicBool,
+    dictation_target: Mutex<DictationTarget>,
+    panel_initialized: AtomicBool,
 }
 
 struct TrayState {
@@ -234,7 +297,8 @@ enum AudioCommand {
     Start {
         app: tauri::AppHandle,
         id: u64,
-        in_app_test: bool,
+        target: DictationTarget,
+        prompt: String,
     },
     Stop {
         app: tauri::AppHandle,
@@ -254,33 +318,59 @@ impl LocalFlow {
             audio_tx,
             current_recording_id: AtomicU64::new(1),
             correction_generation: Arc::new(AtomicU64::new(0)),
-            test_field_active: AtomicBool::new(false),
+            dictation_target: Mutex::new(DictationTarget::External),
+            panel_initialized: AtomicBool::new(false),
         })
     }
 
     fn start_recording(self: &Arc<Self>, app: tauri::AppHandle) -> Result<(), String> {
         let id = self.current_recording_id.fetch_add(1, Ordering::SeqCst);
-        let in_app_test = self.test_field_active.load(Ordering::SeqCst);
+        let target = self.active_dictation_target(&app);
+        let prompt = recording_prompt(&app, &target);
         self.correction_generation.fetch_add(1, Ordering::SeqCst);
-        debug_log(&format!(
-            "start_recording id={id} in_app_test={in_app_test}"
-        ));
+        debug_log(&format!("start_recording id={id} target={target:?}"));
         // Show feedback before cpal opens the microphone. Opening an input stream can take
         // long enough that a hold-to-talk overlay otherwise feels like it never appeared.
-        if !in_app_test {
+        if !target.is_in_app() {
             show_activity_window(&app);
         }
-        let _ = app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
-        if !in_app_test {
+        let _ = app.emit_to(
+            "main",
+            "localflow://audio-level",
+            AudioLevelPayload { level: 0.0 },
+        );
+        if let DictationTarget::NoteEditor(note_id) = &target {
+            emit_note_dictation_state(&app, note_id, "listening");
+        }
+        if !target.is_in_app() {
             emit_status(&app, "recording", Some("Listening..."), None);
         }
         self.audio_tx
             .send(AudioCommand::Start {
                 app,
                 id,
-                in_app_test,
+                target,
+                prompt,
             })
             .map_err(|_| "Audio recorder thread is unavailable.".to_string())
+    }
+
+    fn active_dictation_target(&self, app: &tauri::AppHandle) -> DictationTarget {
+        let settings_focused = app
+            .get_webview_window("settings")
+            .and_then(|window| window.is_focused().ok())
+            .unwrap_or(false);
+        let mut target = self
+            .dictation_target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if target.is_in_app() && !settings_focused {
+            debug_log(&format!(
+                "ignoring stale in-app dictation target {target:?}; settings is not focused"
+            ));
+            *target = DictationTarget::External;
+        }
+        target.clone()
     }
 
     fn stop_recording(self: &Arc<Self>, app: tauri::AppHandle) -> Result<(), String> {
@@ -416,6 +506,7 @@ impl WorkerClient {
         path: &Path,
         delete_after: bool,
         hotwords: Option<&str>,
+        prompt: Option<&str>,
     ) -> Result<(), String> {
         let mut payload = serde_json::json!({
             "type": command,
@@ -428,6 +519,9 @@ impl WorkerClient {
         }
         if let Some(hotwords) = hotwords.filter(|value| !value.trim().is_empty()) {
             payload["hotwords"] = serde_json::json!(hotwords);
+        }
+        if let Some(prompt) = prompt.filter(|value| !value.trim().is_empty()) {
+            payload["context"] = serde_json::json!(prompt);
         }
         debug_log(&format!(
             "worker send command={command} id={recording_id} seq={sequence:?} path={} exists={}",
@@ -456,20 +550,19 @@ fn spawn_audio_thread(
         let mut partial_seq = 0_u64;
 
         loop {
-            match rx.recv_timeout(Duration::from_millis(120)) {
+            match rx.recv_timeout(Duration::from_millis(45)) {
                 Ok(AudioCommand::Start {
                     app,
                     id,
-                    in_app_test,
+                    target,
+                    prompt,
                 }) => {
-                    debug_log(&format!(
-                        "audio thread start id={id} in_app_test={in_app_test}"
-                    ));
+                    debug_log(&format!("audio thread start id={id} target={target:?}"));
                     if session.is_some() {
                         debug_log("audio thread ignored start because a session is active");
                         continue;
                     }
-                    match create_recording_session(id, &app, in_app_test) {
+                    match create_recording_session(id, &app, target.clone(), prompt) {
                         Ok(new_session) => {
                             debug_log(&format!(
                                 "recording session started id={} sample_rate={}",
@@ -478,27 +571,25 @@ fn spawn_audio_thread(
                             response_state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .begin_recording(new_session.id, new_session.in_app_test);
-                            if !new_session.in_app_test {
-                                show_activity_window(&app);
-                                emit_status(&app, "recording", Some("Listening locally..."), None);
-                            }
+                                .begin_recording(new_session.id, new_session.target.clone());
                             last_partial = Instant::now();
                             partial_seq = 0;
                             session = Some(new_session);
                         }
                         Err(err) => {
                             debug_log(&format!("recording start error {err}"));
-                            show_activity_window(&app);
-                            emit_status(&app, "error", Some(&err), None);
+                            emit_target_error(&app, &target, &err);
                         }
                     }
                 }
                 Ok(AudioCommand::Stop { app }) => {
                     debug_log("audio thread stop");
                     if let Some(done) = session.take() {
-                        let _ =
-                            app.emit("localflow://audio-level", AudioLevelPayload { level: 0.0 });
+                        let _ = app.emit_to(
+                            "main",
+                            "localflow://audio-level",
+                            AudioLevelPayload { level: 0.0 },
+                        );
                         finalize_recording(done, &worker, &app, &response_state);
                     } else {
                         debug_log("audio thread stop ignored because no session is active");
@@ -506,6 +597,19 @@ fn spawn_audio_thread(
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(active) = session.as_ref() {
+                        if !active.target.is_in_app() {
+                            let level = f32::from_bits(active.audio_level.load(Ordering::Relaxed));
+                            let _ = active.app.emit_to(
+                                "main",
+                                "localflow://audio-level",
+                                AudioLevelPayload { level },
+                            );
+                        }
+                        // In-app fields receive only the authoritative final result.
+                        // Decoding previews that are never rendered can otherwise delay it.
+                        if active.target.is_in_app() {
+                            continue;
+                        }
                         let delay = if partial_seq == 0 {
                             FIRST_PARTIAL_DELAY
                         } else {
@@ -529,7 +633,8 @@ fn spawn_audio_thread(
 fn create_recording_session(
     id: u64,
     app: &tauri::AppHandle,
-    in_app_test: bool,
+    target: DictationTarget,
+    prompt: String,
 ) -> Result<RecordingSession, String> {
     let host = cpal::default_host();
     let device = host
@@ -549,48 +654,38 @@ fn create_recording_session(
         sample_rate as usize * AUDIO_PREALLOCATE_SECONDS,
     )));
     let samples_for_stream = samples.clone();
+    let audio_level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+    let level_for_stream = audio_level.clone();
     let err_fn = |err| eprintln!("LocalFlow microphone stream error: {err}");
 
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let app = app.clone();
-            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let level = collect_f32(data, channels, &samples_for_stream);
-                    emit_audio_level(&app, level, &mut last_audio_emit);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let app = app.clone();
-            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let level = collect_i16(data, channels, &samples_for_stream);
-                    emit_audio_level(&app, level, &mut last_audio_emit);
-                },
-                err_fn,
-                None,
-            )
-        }
-        cpal::SampleFormat::U16 => {
-            let app = app.clone();
-            let mut last_audio_emit = Instant::now() - Duration::from_millis(60);
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let level = collect_u16(data, channels, &samples_for_stream);
-                    emit_audio_level(&app, level, &mut last_audio_emit);
-                },
-                err_fn,
-                None,
-            )
-        }
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _| {
+                let level = collect_f32(data, channels, &samples_for_stream);
+                level_for_stream.store(level.to_bits(), Ordering::Relaxed);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                let level = collect_i16(data, channels, &samples_for_stream);
+                level_for_stream.store(level.to_bits(), Ordering::Relaxed);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                let level = collect_u16(data, channels, &samples_for_stream);
+                level_for_stream.store(level.to_bits(), Ordering::Relaxed);
+            },
+            err_fn,
+            None,
+        ),
         other => {
             return Err(format!("Unsupported microphone sample format: {other:?}"));
         }
@@ -603,10 +698,13 @@ fn create_recording_session(
 
     Ok(RecordingSession {
         id,
+        app: app.clone(),
         sample_rate,
         samples,
+        audio_level,
         hotwords: recording_hotwords(app),
-        in_app_test,
+        prompt,
+        target,
         _stream: stream,
     })
 }
@@ -651,6 +749,7 @@ fn send_partial(
         &path,
         true,
         Some(&session.hotwords),
+        Some(&session.prompt),
     ) {
         debug_log(&format!("worker partial send failed seq={sequence} {err}"));
         return false;
@@ -670,6 +769,12 @@ fn finalize_recording(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .mark_partials_stale(session.id);
+    if let DictationTarget::NoteEditor(note_id) = &session.target {
+        emit_note_dictation_state(app, note_id, "transcribing");
+    }
+    if !session.target.is_in_app() {
+        emit_status(app, "transcribing", Some("Finishing locally..."), None);
+    }
     let samples = snapshot_samples(&session.samples);
     debug_log(&format!(
         "finalize id={} samples={} seconds={:.2}",
@@ -678,36 +783,28 @@ fn finalize_recording(
         samples.len() as f32 / session.sample_rate as f32
     ));
     if samples.len() < (session.sample_rate as usize / 8) {
-        show_activity_window(app);
-        emit_status(
+        emit_target_error(
             app,
-            "error",
-            Some("Recording was too short to transcribe."),
-            None,
+            &session.target,
+            "Recording was too short to transcribe.",
         );
+        discard_recording_response(response_state, session.id);
         return;
     }
 
     let path = temp_wav_path(session.id, "final");
     if let Err(err) = write_wav(&path, session.sample_rate, &samples) {
         debug_log(&format!("final wav write failed {err}"));
-        show_activity_window(app);
-        emit_status(
+        emit_target_error(
             app,
-            "error",
-            Some(&format!("Could not write recording: {err}")),
-            None,
+            &session.target,
+            &format!("Could not write recording: {err}"),
         );
+        discard_recording_response(response_state, session.id);
         return;
     }
 
-    if !session.in_app_test {
-        show_activity_window(app);
-    }
     debug_log(&format!("final wav written {}", path.display()));
-    if !session.in_app_test {
-        emit_status(app, "transcribing", Some("Finishing locally..."), None);
-    }
     if let Err(err) = worker.send(
         "final",
         session.id,
@@ -715,10 +812,95 @@ fn finalize_recording(
         &path,
         true,
         Some(&session.hotwords),
+        Some(&session.prompt),
     ) {
         debug_log(&format!("worker final send failed {err}"));
-        emit_status(app, "error", Some(&err), None);
+        emit_target_error(app, &session.target, &err);
+        discard_recording_response(response_state, session.id);
     }
+}
+
+fn discard_recording_response(response_state: &SharedWorkerResponseState, recording_id: u64) {
+    response_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .discard(recording_id);
+}
+
+fn recording_prompt(app: &tauri::AppHandle, target: &DictationTarget) -> String {
+    match target {
+        // External fields can change between invocations, so carrying prior text
+        // across applications would bias unrelated dictations. Note context is
+        // filled from the selected note once the notes store is available.
+        DictationTarget::External | DictationTarget::TestField => String::new(),
+        DictationTarget::NoteEditor(note_id) => app
+            .try_state::<Arc<notes::NotesStore>>()
+            .and_then(|store| store.read(note_id).ok())
+            .map(|note| note_context_prompt(&note.title, &note.body))
+            .unwrap_or_default(),
+    }
+}
+
+fn note_context_prompt(title: &str, body: &str) -> String {
+    let title = title.trim();
+    let body = body.trim();
+    if title.is_empty() {
+        return trailing_chars(body, MAX_CONTEXT_CHARS);
+    }
+    if body.is_empty() {
+        return title.chars().take(MAX_CONTEXT_CHARS).collect();
+    }
+
+    // Preserve the note's subject while giving most of the prompt budget to
+    // the immediately preceding prose.
+    let title: String = title.chars().take(80).collect();
+    let body_limit = MAX_CONTEXT_CHARS.saturating_sub(title.chars().count() + 2);
+    format!("{title}. {}", trailing_chars(body, body_limit))
+}
+
+fn trailing_chars(value: &str, limit: usize) -> String {
+    let count = value.chars().count();
+    value.chars().skip(count.saturating_sub(limit)).collect()
+}
+
+fn emit_target_error(app: &tauri::AppHandle, target: &DictationTarget, message: &str) {
+    match target {
+        DictationTarget::External => {
+            show_activity_window(app);
+            emit_status(app, "error", Some(message), None);
+        }
+        DictationTarget::TestField => {
+            let _ = app.emit_to(
+                "settings",
+                "localflow://test-error",
+                TranscriptPayload {
+                    text: message.to_string(),
+                },
+            );
+        }
+        DictationTarget::NoteEditor(note_id) => {
+            emit_note_dictation_state(app, note_id, "idle");
+            let _ = app.emit_to(
+                "settings",
+                "localflow://note-error",
+                NoteDictationPayload {
+                    note_id: note_id.clone(),
+                    text: message.to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn emit_note_dictation_state(app: &tauri::AppHandle, note_id: &str, state: &str) {
+    let _ = app.emit_to(
+        "settings",
+        "localflow://note-dictation-state",
+        NoteDictationStatePayload {
+            note_id: note_id.to_string(),
+            state: state.to_string(),
+        },
+    );
 }
 
 fn handle_worker_message(
@@ -733,13 +915,13 @@ fn handle_worker_message(
     match message.message_type.as_str() {
         "ready" => emit_status(app, "idle", Some("Hold Option + Space"), None),
         "partial" => {
-            let (fresh, in_app_test) = {
+            let (fresh, target) = {
                 let state = response_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 (
                     state.accepts_partial(message.recording_id, message.sequence),
-                    state.is_in_app_test(),
+                    state.target_for(message.recording_id),
                 )
             };
             if !fresh {
@@ -749,20 +931,20 @@ fn handle_worker_message(
                 ));
                 return;
             }
-            if in_app_test {
+            if target.is_in_app() {
                 return;
             }
 
             // An empty fresh partial intentionally clears text left by the previous decode.
             let text = message.text.unwrap_or_default();
-            let _ = app.emit("localflow://partial", TranscriptPayload { text });
+            let _ = app.emit_to("main", "localflow://partial", TranscriptPayload { text });
         }
         "final" => {
-            let in_app_test = response_state
+            let target = response_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take_final(message.recording_id);
-            let Some(in_app_test) = in_app_test else {
+            let Some(target) = target else {
                 debug_log(&format!(
                     "ignored stale or duplicate final id={:?}",
                     message.recording_id
@@ -773,35 +955,44 @@ fn handle_worker_message(
             let text = message.text.unwrap_or_default();
             debug_log(&format!("final text chars={}", text.chars().count()));
             if text.trim().is_empty() {
-                if in_app_test {
-                    let _ = app.emit_to(
-                        "settings",
-                        "localflow://test-error",
-                        TranscriptPayload {
-                            text:
-                                "No speech detected. Hold the shortcut until you finish speaking."
-                                    .to_string(),
-                        },
-                    );
-                    return;
-                }
-                emit_status(app, "error", Some("No speech detected."), None);
-                return;
-            }
-            maybe_log_transcript(app, &text);
-
-            let _ = app.emit(
-                "localflow://final",
-                TranscriptPayload { text: text.clone() },
-            );
-            if in_app_test {
-                let _ = app.emit_to(
-                    "settings",
-                    "localflow://test-dictation",
-                    TranscriptPayload { text },
+                emit_target_error(
+                    app,
+                    &target,
+                    "No speech detected. Hold the shortcut until you finish speaking.",
                 );
                 return;
             }
+
+            match target {
+                DictationTarget::TestField => {
+                    let _ = app.emit_to(
+                        "settings",
+                        "localflow://test-dictation",
+                        TranscriptPayload { text },
+                    );
+                    return;
+                }
+                DictationTarget::NoteEditor(note_id) => {
+                    let _ = app.emit_to(
+                        "settings",
+                        "localflow://note-dictation",
+                        NoteDictationPayload {
+                            note_id: note_id.clone(),
+                            text,
+                        },
+                    );
+                    emit_note_dictation_state(app, &note_id, "idle");
+                    return;
+                }
+                DictationTarget::External => {}
+            }
+
+            maybe_log_transcript(app, &text);
+            let _ = app.emit_to(
+                "main",
+                "localflow://final",
+                TranscriptPayload { text: text.clone() },
+            );
 
             emit_status(app, "inserting", Some("Pasting transcript..."), Some(&text));
             match insert_text(&text) {
@@ -842,13 +1033,13 @@ fn handle_worker_message(
             }
         }
         "error" => {
-            let (fresh, in_app_test) = {
+            let (fresh, target) = {
                 let state = response_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 (
                     state.accepts_error(message.recording_id, message.sequence),
-                    state.is_in_app_test(),
+                    state.target_for(message.recording_id),
                 )
             };
             if !fresh {
@@ -863,18 +1054,7 @@ fn handle_worker_message(
                 .message
                 .as_deref()
                 .unwrap_or("Could not transcribe that recording. Try again.");
-            if in_app_test {
-                let _ = app.emit_to(
-                    "settings",
-                    "localflow://test-error",
-                    TranscriptPayload {
-                        text: error_message.to_string(),
-                    },
-                );
-                return;
-            }
-
-            emit_status(app, "error", Some(error_message), None);
+            emit_target_error(app, &target, error_message);
         }
         _ => {}
     }
@@ -936,14 +1116,6 @@ fn normalized_audio_level(energy: f32, count: usize) -> f32 {
         return 0.0;
     }
     ((energy / count as f32).sqrt() * 7.0).clamp(0.0, 1.0)
-}
-
-fn emit_audio_level(app: &tauri::AppHandle, level: f32, last_emitted: &mut Instant) {
-    if last_emitted.elapsed() < Duration::from_millis(45) {
-        return;
-    }
-    *last_emitted = Instant::now();
-    let _ = app.emit("localflow://audio-level", AudioLevelPayload { level });
 }
 
 fn snapshot_samples(samples: &Arc<Mutex<Vec<f32>>>) -> Vec<f32> {
@@ -1091,7 +1263,8 @@ fn emit_status(
     message: Option<&str>,
     transcript: Option<&str>,
 ) {
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "localflow://status",
         StatusPayload {
             state: state.to_string(),
@@ -1124,13 +1297,29 @@ fn elevate_overlay_window(window: &tauri::WebviewWindow) {
             return;
         };
         let native_window = unsafe { &*(native_window.cast::<NSWindow>()) };
-        let behavior = native_window.collectionBehavior()
-            | NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::IgnoresCycle
-            | NSWindowCollectionBehavior::CanJoinAllApplications;
+        let mut behavior = native_window.collectionBehavior();
+        behavior.remove(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::Managed
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::ParticipatesInCycle
+                | NSWindowCollectionBehavior::FullScreenPrimary
+                | NSWindowCollectionBehavior::FullScreenNone
+                | NSWindowCollectionBehavior::FullScreenAllowsTiling
+                | NSWindowCollectionBehavior::Primary
+                | NSWindowCollectionBehavior::Auxiliary,
+        );
+        behavior.insert(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::FullScreenDisallowsTiling
+                | NSWindowCollectionBehavior::CanJoinAllApplications,
+        );
         native_window.setCollectionBehavior(behavior);
+        native_window.setHidesOnDeactivate(false);
+        native_window.setCanHide(false);
         native_window.setLevel(OVERLAY_WINDOW_LEVEL);
         native_window.orderFrontRegardless();
         debug_log(&format!(
@@ -1171,6 +1360,10 @@ fn show_bubble_at_size(app: &tauri::AppHandle, width: f64, height: f64) {
         let _ = window.set_focusable(false);
         let _ = window.set_visible_on_all_workspaces(true);
         let _ = window.unminimize();
+        // On macOS Tao implements this setter as an asynchronous change to the much lower
+        // NSFloatingWindowLevel. Calling it here can run after `elevate_overlay_window` and
+        // silently demote the HUD. The native presentation below is the sole macOS authority.
+        #[cfg(not(target_os = "macos"))]
         let _ = window.set_always_on_top(true);
         // Match the familiar dictation affordance: compact and centered just above the Dock.
         // Monitor geometry is physical pixels, so scale the logical window dimensions too.
@@ -1226,16 +1419,42 @@ fn show_panel(app: &tauri::AppHandle, view: &str) {
     show_bubble(app);
     if let Some(window) = app.get_webview_window("settings") {
         let _ = app.emit_to("settings", "localflow://view", view);
-        let _ = window.set_size(Size::Logical(LogicalSize {
-            width: 820.0,
-            height: 680.0,
-        }));
+        let first_show = app
+            .try_state::<Arc<LocalFlow>>()
+            .map(|flow| !flow.panel_initialized.swap(true, Ordering::SeqCst))
+            .unwrap_or(false);
+        if first_show {
+            let _ = window.set_size(Size::Logical(LogicalSize {
+                width: 940.0,
+                height: 720.0,
+            }));
+            let _ = window.center();
+        }
         let _ = window.set_focusable(true);
         let _ = window.set_always_on_top(false);
-        let _ = window.center();
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+fn show_new_note(app: &tauri::AppHandle) {
+    show_panel(app, "diagnostics");
+    let _ = app.emit_to("settings", "localflow://open-settings-page", "notes");
+}
+
+fn clear_dictation_target(app: &tauri::AppHandle) {
+    if let Some(flow) = app.try_state::<Arc<LocalFlow>>() {
+        let mut target = flow
+            .dictation_target
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if target.is_in_app() {
+            debug_log(&format!(
+                "settings lost focus; resetting dictation target from {target:?}"
+            ));
+            *target = DictationTarget::External;
+        }
     }
 }
 
@@ -1246,9 +1465,7 @@ fn collapse_bubble(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn close_panel(app: tauri::AppHandle) {
-    if let Some(flow) = app.try_state::<Arc<LocalFlow>>() {
-        flow.test_field_active.store(false, Ordering::SeqCst);
-    }
+    clear_dictation_target(&app);
     if let Some(window) = app.get_webview_window("settings") {
         let _ = window.hide();
     }
@@ -1369,8 +1586,101 @@ fn read_transcript_history(limit: usize) -> Vec<TranscriptHistoryEntry> {
 }
 
 #[tauri::command]
+async fn list_notes(
+    store: tauri::State<'_, Arc<notes::NotesStore>>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<notes::NoteSummary>, String> {
+    let store = store.inner().clone();
+    let query = query.unwrap_or_default();
+    let limit = limit.unwrap_or(100).clamp(1, 200);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.list(&query, limit).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("Notes task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn read_note(
+    store: tauri::State<'_, Arc<notes::NotesStore>>,
+    id: String,
+) -> Result<notes::Note, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.read(&id).map_err(|err| err.to_string()))
+        .await
+        .map_err(|err| format!("Notes task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn create_note(
+    store: tauri::State<'_, Arc<notes::NotesStore>>,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<notes::Note, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .create(title.unwrap_or_default(), body.unwrap_or_default())
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("Notes task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn save_note(
+    store: tauri::State<'_, Arc<notes::NotesStore>>,
+    id: String,
+    title: String,
+    body: String,
+    base_revision: u64,
+) -> Result<notes::Note, String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .save(&id, title, body, base_revision)
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("Notes task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn delete_note(
+    store: tauri::State<'_, Arc<notes::NotesStore>>,
+    id: String,
+) -> Result<(), String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.delete(&id).map_err(|err| err.to_string()))
+        .await
+        .map_err(|err| format!("Notes task failed: {err}"))?
+}
+
+#[tauri::command]
 fn set_test_field_active(flow: tauri::State<'_, Arc<LocalFlow>>, active: bool) {
-    flow.test_field_active.store(active, Ordering::SeqCst);
+    let mut target = flow
+        .dictation_target
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if active {
+        *target = DictationTarget::TestField;
+    } else if *target == DictationTarget::TestField {
+        *target = DictationTarget::External;
+    }
+}
+
+#[tauri::command]
+fn set_note_field_active(flow: tauri::State<'_, Arc<LocalFlow>>, note_id: String, active: bool) {
+    let mut target = flow
+        .dictation_target
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if active {
+        *target = DictationTarget::NoteEditor(note_id);
+    } else if matches!(&*target, DictationTarget::NoteEditor(active_id) if active_id == &note_id) {
+        *target = DictationTarget::External;
+    }
 }
 
 #[tauri::command]
@@ -1617,9 +1927,23 @@ fn maybe_log_transcript(app: &tauri::AppHandle, text: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
-    prune_transcript_log(&path, timestamp, settings.log_retention_days);
+    let day = timestamp / (24 * 60 * 60);
+    let previous_day = LAST_HISTORY_PRUNE_DAY.load(Ordering::Relaxed);
+    if previous_day != day
+        && LAST_HISTORY_PRUNE_DAY
+            .compare_exchange(previous_day, day, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        prune_transcript_log(&path, timestamp, settings.log_retention_days);
+    }
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{timestamp}\t{}", text.replace('\n', " "));
+        let entry = TranscriptHistoryEntry {
+            timestamp,
+            text: text.trim().replace('\n', " "),
+        };
+        if writeln!(file, "{}\t{}", entry.timestamp, entry.text).is_ok() {
+            let _ = app.emit_to("settings", "localflow://history-appended", entry);
+        }
     }
 }
 
@@ -1737,6 +2061,8 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
     let show_bubble_item =
         MenuItem::with_id(app, "show_bubble", "Show LocalFlow", true, None::<&str>)
             .map_err(|err| format!("Could not create show-bubble menu item: {err}"))?;
+    let new_note = MenuItem::with_id(app, "new_note", "New Note…", true, None::<&str>)
+        .map_err(|err| format!("Could not create new-note menu item: {err}"))?;
     let diagnostics = MenuItem::with_id(app, "diagnostics", "Open Settings", true, None::<&str>)
         .map_err(|err| format!("Could not create diagnostics menu item: {err}"))?;
     let permissions = MenuItem::with_id(
@@ -1769,6 +2095,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
             &status,
             &sep1,
             &show_bubble_item,
+            &new_note,
             &onboarding,
             &diagnostics,
             &permissions,
@@ -1785,6 +2112,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().0.as_str() {
             "show_bubble" => show_bubble(app),
+            "new_note" => show_new_note(app),
             "onboarding" => show_panel(app, "onboarding"),
             "diagnostics" => show_panel(app, "diagnostics"),
             "permissions" => {
@@ -1796,7 +2124,7 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
                 settings.launch_at_login = next;
                 if save_settings(app, &settings).is_ok() && set_launch_agent(app, next).is_ok() {
                     update_tray_launch_item(app, next);
-                    let _ = app.emit("localflow://settings", settings);
+                    let _ = app.emit_to("settings", "localflow://settings", settings);
                 }
             }
             "quit" => app.exit(0),
@@ -1856,11 +2184,28 @@ fn register_hotkey(app: &mut tauri::App, flow: Arc<LocalFlow>) -> Result<(), Str
 pub fn run() {
     debug_log("app run");
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if window.label() == "settings"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed
+                )
+            {
+                // DOM blur does not reliably fire when macOS moves focus to another app. Never
+                // let a stale Notes/test-field target suppress the external dictation HUD.
+                clear_dictation_target(window.app_handle());
+            }
+        })
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let app_handle = app.handle().clone();
+            let notes_store = Arc::new(
+                notes::NotesStore::load(app_support_dir().join("notes"))
+                    .map_err(|err| setup_error(err.to_string()))?,
+            );
+            app.manage(notes_store);
             let flow = Arc::new(LocalFlow::new(&app_handle).map_err(setup_error)?);
             setup_tray(app).map_err(setup_error)?;
             register_hotkey(app, flow.clone()).map_err(setup_error)?;
@@ -1877,18 +2222,24 @@ pub fn run() {
             collapse_bubble,
             complete_onboarding,
             copy_text,
+            create_note,
+            delete_note,
             get_app_snapshot,
+            list_notes,
             open_diagnostics,
             open_onboarding,
             open_permission_settings,
             read_adaptive_vocabulary,
             read_diagnostics,
+            read_note,
             read_transcript_history,
             remove_learned_term,
             set_adaptive_learning,
             set_dictation_hotwords,
             set_launch_at_login,
             set_log_retention_days,
+            set_note_field_active,
+            save_note,
             set_test_field_active,
             set_transcript_logging,
         ])
@@ -1922,8 +2273,9 @@ fn debug_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_hotword_sources, normalize_hotwords, parse_transcript_history, recent_sample_window,
-        AppSettings, WorkerResponseState, MAX_HOTWORDS_CHARS,
+        merge_hotword_sources, normalize_hotwords, note_context_prompt, parse_transcript_history,
+        recent_sample_window, AppSettings, DictationTarget, WorkerResponseState, MAX_CONTEXT_CHARS,
+        MAX_HOTWORDS_CHARS,
     };
 
     #[test]
@@ -1932,7 +2284,7 @@ mod tests {
         assert!(!state.accepts_partial(Some(7), Some(1)));
         assert_eq!(state.take_final(Some(7)), None);
 
-        state.begin_recording(7, false);
+        state.begin_recording(7, DictationTarget::External);
         state.note_partial_sent(7, 1);
         assert!(state.accepts_partial(Some(7), Some(1)));
         assert!(!state.accepts_partial(None, Some(1)));
@@ -1950,14 +2302,28 @@ mod tests {
 
         assert_eq!(state.take_final(None), None);
         assert_eq!(state.take_final(Some(6)), None);
-        assert_eq!(state.take_final(Some(7)), Some(false));
+        assert_eq!(state.take_final(Some(7)), Some(DictationTarget::External));
         assert_eq!(state.take_final(Some(7)), None);
 
-        state.begin_recording(8, true);
+        state.begin_recording(8, DictationTarget::TestField);
         assert_eq!(state.take_final(Some(7)), None);
         assert!(state.accepts_error(Some(8), None));
         assert!(!state.accepts_error(Some(7), None));
-        assert_eq!(state.take_final(Some(8)), Some(true));
+        assert_eq!(state.take_final(Some(8)), Some(DictationTarget::TestField));
+    }
+
+    #[test]
+    fn worker_response_state_keeps_rapid_consecutive_finals_routable() {
+        let mut state = WorkerResponseState::default();
+        state.begin_recording(12, DictationTarget::External);
+        state.mark_partials_stale(12);
+        state.begin_recording(13, DictationTarget::NoteEditor("note-13".to_string()));
+
+        assert_eq!(state.take_final(Some(12)), Some(DictationTarget::External));
+        assert_eq!(
+            state.take_final(Some(13)),
+            Some(DictationTarget::NoteEditor("note-13".to_string()))
+        );
     }
 
     #[test]
@@ -1970,6 +2336,16 @@ mod tests {
         );
         assert_eq!(recent_sample_window(&samples, 2, 10), samples.as_slice());
         assert!(recent_sample_window(&samples, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn note_context_keeps_the_subject_and_recent_body_tail() {
+        let body = format!("discard this early section {} ending", "x".repeat(400));
+        let prompt = note_context_prompt("Project Atlas", &body);
+
+        assert!(prompt.starts_with("Project Atlas. "));
+        assert!(prompt.ends_with("ending"));
+        assert!(prompt.chars().count() <= MAX_CONTEXT_CHARS);
     }
 
     #[test]

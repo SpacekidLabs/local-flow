@@ -3,7 +3,8 @@
 
 The worker loads faster-whisper once and accepts commands on stdin:
 {"type":"partial"|"final","recording_id":1,"sequence":1,
- "path":"/tmp/audio.wav","delete_after":true,"hotwords":"optional hints"}
+ "path":"/tmp/audio.wav","delete_after":true,"hotwords":"optional hints",
+ "prompt":"optional preceding text"}
 
 Input is read on a dedicated thread so obsolete partial requests can be
 coalesced while the single local model is busy decoding. Final requests are
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 try:
+    import numpy as np
     from faster_whisper import WhisperModel
 except Exception as exc:  # pragma: no cover - surfaced to Rust/UI
     print(
@@ -42,12 +44,14 @@ except Exception as exc:  # pragma: no cover - surfaced to Rust/UI
 MODEL_PATH = Path(os.environ.get("LOCALFLOW_MODEL_PATH", "models/distil-small.en"))
 DEBUG_KEEP_AUDIO = os.environ.get("LOCALFLOW_DEBUG_KEEP_AUDIO") == "1"
 MAX_HOTWORDS_CHARS = 500
+MAX_CONTEXT_CHARS = 240
 VAD_PARAMETERS = {
     "threshold": 0.5,
     "min_speech_duration_ms": 100,
     "min_silence_duration_ms": 300,
     "speech_pad_ms": 200,
 }
+WARMUP_SAMPLES = 8_000
 
 _EMIT_LOCK = threading.Lock()
 
@@ -133,6 +137,23 @@ def sanitize_hotwords(value: Any, limit: int = MAX_HOTWORDS_CHARS) -> str | None
     return _fit_hotword_terms(_hotword_terms(value), max(0, limit))
 
 
+def sanitize_context(value: Any, limit: int = MAX_CONTEXT_CHARS) -> str | None:
+    """Return the recent printable context within a small character budget.
+
+    Context is optional and supplied per command. Keeping the suffix gives the
+    decoder the words immediately before the new dictation without allowing a
+    large document to consume Whisper's prompt budget.
+    """
+
+    if not isinstance(value, str) or limit <= 0:
+        return None
+    printable = "".join(char if char.isprintable() else " " for char in value)
+    normalized = " ".join(printable.split())
+    if not normalized:
+        return None
+    return normalized[-limit:]
+
+
 ENV_HOTWORDS = sanitize_hotwords(os.environ.get("LOCALFLOW_HOTWORDS"))
 
 
@@ -203,6 +224,7 @@ class WorkerCommand:
     path: Path
     delete_after: bool
     hotwords: str | None = None
+    context: str | None = None
     enqueued_at: float = field(default_factory=time.perf_counter)
 
 
@@ -349,6 +371,7 @@ def parse_command(payload: Any, fallback_sequence: int) -> WorkerCommand:
         path=Path(path_value),
         delete_after=bool(payload.get("delete_after", True)),
         hotwords=sanitize_hotwords(payload.get("hotwords")),
+        context=sanitize_context(payload.get("context", payload.get("prompt"))),
     )
 
 
@@ -393,7 +416,10 @@ def read_commands(
 
 
 def transcribe(
-    model: WhisperModel, path: Path, hotwords: str | None = None
+    model: WhisperModel,
+    path: Path,
+    hotwords: str | None = None,
+    context: str | None = None,
 ) -> TranscriptionResult:
     started_at = time.perf_counter()
     segments_iter, info = model.transcribe(
@@ -408,6 +434,7 @@ def transcribe(
         temperature=0.0,
         without_timestamps=True,
         hotwords=hotwords,
+        initial_prompt=context,
     )
     segments = list(segments_iter)
     decode_ms = (time.perf_counter() - started_at) * 1000.0
@@ -431,6 +458,36 @@ def transcribe(
     )
 
 
+def warm_up_model(model: WhisperModel) -> bool:
+    """Run one short silent decode so the first dictation is not the cold pass.
+
+    VAD is disabled deliberately: filtering silence before inference would not
+    exercise the encoder and decoder. Warm-up is best effort because a working
+    model should remain available even if this optional pass fails.
+    """
+
+    if os.environ.get("LOCALFLOW_SKIP_WARMUP") == "1":
+        return False
+
+    try:
+        segments, _info = model.transcribe(
+            np.zeros(WARMUP_SAMPLES, dtype=np.float32),
+            language="en",
+            task="transcribe",
+            beam_size=1,
+            best_of=1,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            temperature=0.0,
+            without_timestamps=True,
+        )
+        list(segments)
+        return True
+    except Exception as exc:
+        print(f"LocalFlow model warm-up skipped: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
 def process_command(
     model: WhisperModel,
     command: WorkerCommand,
@@ -449,6 +506,7 @@ def process_command(
             model,
             command.path,
             combine_hotwords(ENV_HOTWORDS, command.hotwords),
+            command.context,
         )
         decode_ms = result.decode_ms
         speech_seconds = result.speech_seconds
@@ -507,6 +565,8 @@ def main() -> int:
     except Exception as exc:
         emit({"type": "error", "message": f"Could not load local model: {exc}"})
         return 1
+
+    warm_up_model(model)
 
     emit({"type": "ready"})
     scheduler = CommandScheduler()

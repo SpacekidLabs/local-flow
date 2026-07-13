@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   BookOpenText,
+  ArrowLeft,
   Check,
   ClipboardCheck,
   Copy,
@@ -12,9 +13,13 @@ import {
   Keyboard,
   LockKeyhole,
   Mic,
+  NotebookPen,
+  Plus,
   Power,
+  Search,
   Settings,
   ShieldCheck,
+  Trash2,
   TriangleAlert,
   X,
 } from "lucide-react";
@@ -31,7 +36,7 @@ type FlowState =
   | "error";
 
 type ViewMode = "bubble" | "onboarding" | "diagnostics";
-type SettingsPage = "dictation" | "history" | "vocabulary" | "diagnostics";
+type SettingsPage = "dictation" | "notes" | "history" | "vocabulary" | "diagnostics";
 
 type StatusPayload = {
   state: FlowState;
@@ -83,6 +88,32 @@ type LearnedTerm = {
 
 type AdaptiveVocabularyPayload = {
   learned_terms: LearnedTerm[];
+};
+
+type NoteSummary = {
+  id: string;
+  title: string;
+  preview: string;
+  created_at: number;
+  updated_at: number;
+  revision: number;
+};
+
+type Note = NoteSummary & {
+  body: string;
+};
+
+type NoteEventPayload = {
+  note_id: string;
+  text: string;
+};
+
+type NoteSaveState = "saved" | "unsaved" | "saving" | "error";
+type NoteDictationState = "idle" | "listening" | "transcribing";
+
+type NoteDictationStatePayload = {
+  note_id: string;
+  state: NoteDictationState;
 };
 
 const idlePayload: StatusPayload = {
@@ -156,14 +187,595 @@ function LocalFlowMark({ size = 28 }: { size?: number }) {
   );
 }
 
+const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
 function formatHistoryTime(timestamp: number) {
   const milliseconds = timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
-  return new Intl.DateTimeFormat(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(new Date(milliseconds));
+  return dateTimeFormatter.format(new Date(milliseconds));
+}
+
+function displayNoteTitle(note: Pick<NoteSummary, "title">) {
+  return note.title.trim() || "Untitled note";
+}
+
+function notePreview(body: string) {
+  return body.replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+function noteSummary(note: Note): NoteSummary {
+  return {
+    id: note.id,
+    title: note.title,
+    preview: notePreview(note.body),
+    created_at: note.created_at,
+    updated_at: note.updated_at,
+    revision: note.revision,
+  };
+}
+
+function sortNotes(notes: NoteSummary[]) {
+  return [...notes].sort((left, right) => right.updated_at - left.updated_at);
+}
+
+function insertNoteDictation(body: string, dictatedText: string, start: number, end: number) {
+  const text = dictatedText.trim();
+  if (!text) return { body, cursor: start };
+
+  const left = body.slice(0, start);
+  const right = body.slice(end);
+  const prefix = left && !/\s$/.test(left) && !/^[,.;:!?)]/.test(text) ? " " : "";
+  const endsWithOpeningPunctuation = ["(", "[", "{", "/", "-"].some((mark) => text.endsWith(mark));
+  const suffix = right && !/^\s/.test(right) && !endsWithOpeningPunctuation ? " " : "";
+  const insertion = `${prefix}${text}${suffix}`;
+  return {
+    body: `${left}${insertion}${right}`,
+    cursor: left.length + insertion.length,
+  };
+}
+
+function NotesPage({
+  active,
+  createRequested,
+  onCreateHandled,
+}: {
+  active: boolean;
+  createRequested: boolean;
+  onCreateHandled: () => void;
+}) {
+  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [activeNote, setActiveNoteState] = useState<Note | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [listLoading, setListLoading] = useState(true);
+  const [noteLoading, setNoteLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [saveState, setSaveState] = useState<NoteSaveState>("saved");
+  const [dictationState, setDictationState] = useState<NoteDictationState>("idle");
+  const [noteError, setNoteError] = useState("");
+  const activeNoteRef = useRef<Note | null>(null);
+  const bodyRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const newButtonRef = useRef<HTMLButtonElement | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const savePromiseRef = useRef<Promise<boolean> | null>(null);
+  const dirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const selectionRequestRef = useRef(0);
+  const pendingCursorRef = useRef<{ noteId: string; cursor: number } | null>(null);
+  const creatingRef = useRef(false);
+  const deletingRef = useRef(false);
+  const persistRef = useRef<() => Promise<boolean>>(async () => true);
+  const createRef = useRef<() => Promise<void>>(async () => undefined);
+  const dictationRef = useRef<(payload: NoteEventPayload) => void>(() => undefined);
+
+  const setActiveNote = (note: Note | null) => {
+    activeNoteRef.current = note;
+    setActiveNoteState(note);
+  };
+
+  const scheduleSave = () => {
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void persistRef.current();
+    }, 300);
+  };
+
+  const updateDraft = (patch: Partial<Pick<Note, "title" | "body">>) => {
+    const current = activeNoteRef.current;
+    if (!current) return;
+    const next = { ...current, ...patch };
+    activeNoteRef.current = next;
+    setActiveNoteState(next);
+    dirtyRef.current = true;
+    setSaveState("unsaved");
+    setNoteError("");
+    setNotes((existing) =>
+      existing.map((summary) =>
+        summary.id === next.id
+          ? { ...summary, title: next.title, preview: notePreview(next.body) }
+          : summary,
+      ),
+    );
+    scheduleSave();
+  };
+
+  persistRef.current = async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    if (savePromiseRef.current) {
+      const previousSucceeded = await savePromiseRef.current;
+      if (!previousSucceeded) return false;
+      return dirtyRef.current ? persistRef.current() : true;
+    }
+
+    const draft = activeNoteRef.current;
+    if (!draft || !dirtyRef.current) return true;
+
+    const snapshot = { ...draft };
+    dirtyRef.current = false;
+    if (mountedRef.current) setSaveState("saving");
+
+    const request = invoke<Note>("save_note", {
+      id: snapshot.id,
+      title: snapshot.title,
+      body: snapshot.body,
+      baseRevision: snapshot.revision,
+    })
+      .then((saved) => {
+        const current = activeNoteRef.current;
+        if (current?.id === snapshot.id) {
+          const merged: Note = {
+            ...current,
+            created_at: saved.created_at,
+            updated_at: saved.updated_at,
+            revision: saved.revision,
+          };
+          activeNoteRef.current = merged;
+          if (mountedRef.current) setActiveNoteState(merged);
+          if (mountedRef.current) {
+            setNotes((existing) =>
+              sortNotes([
+                noteSummary(merged),
+                ...existing.filter((summary) => summary.id !== merged.id),
+              ]),
+            );
+          }
+        }
+        if (mountedRef.current) setSaveState(dirtyRef.current ? "unsaved" : "saved");
+        return true;
+      })
+      .catch((error) => {
+        if (activeNoteRef.current?.id === snapshot.id) dirtyRef.current = true;
+        if (mountedRef.current) {
+          setSaveState("error");
+          setNoteError(String(error));
+        }
+        return false;
+      })
+      .finally(() => {
+        savePromiseRef.current = null;
+      });
+
+    savePromiseRef.current = request;
+    const succeeded = await request;
+    if (succeeded && dirtyRef.current && activeNoteRef.current?.id === snapshot.id) {
+      return persistRef.current();
+    }
+    return succeeded;
+  };
+
+  const openNote = async (id: string) => {
+    if (id === activeNoteRef.current?.id) {
+      setSelectedId(id);
+      setDetailOpen(true);
+      window.requestAnimationFrame(() => bodyRef.current?.focus());
+      return;
+    }
+
+    if (!(await persistRef.current())) return;
+    const previousId = activeNoteRef.current?.id ?? null;
+    const requestId = ++selectionRequestRef.current;
+    setSelectedId(id);
+    setNoteLoading(true);
+    setNoteError("");
+    setConfirmDelete(false);
+    try {
+      const note = await invoke<Note>("read_note", { id });
+      if (!mountedRef.current || requestId !== selectionRequestRef.current) return;
+      dirtyRef.current = false;
+      setActiveNote(note);
+      setDictationState("idle");
+      setSaveState("saved");
+      setDetailOpen(true);
+      window.requestAnimationFrame(() => bodyRef.current?.focus());
+    } catch (error) {
+      if (!mountedRef.current || requestId !== selectionRequestRef.current) return;
+      setSelectedId(previousId);
+      setNoteError(String(error));
+    } finally {
+      if (mountedRef.current && requestId === selectionRequestRef.current) setNoteLoading(false);
+    }
+  };
+
+  createRef.current = async () => {
+    if (listLoading || creatingRef.current || !(await persistRef.current())) return;
+    creatingRef.current = true;
+    setCreating(true);
+    setNoteError("");
+    setConfirmDelete(false);
+    try {
+      const note = await invoke<Note>("create_note", { title: "", body: "" });
+      if (!mountedRef.current) return;
+      dirtyRef.current = false;
+      setActiveNote(note);
+      setDictationState("idle");
+      setSelectedId(note.id);
+      setNotes((existing) =>
+        sortNotes([noteSummary(note), ...existing.filter((item) => item.id !== note.id)]),
+      );
+      setSaveState("saved");
+      setDetailOpen(true);
+      window.requestAnimationFrame(() => bodyRef.current?.focus());
+    } catch (error) {
+      if (mountedRef.current) setNoteError(String(error));
+    } finally {
+      creatingRef.current = false;
+      if (mountedRef.current) setCreating(false);
+    }
+  };
+
+  const deleteActiveNote = async () => {
+    const note = activeNoteRef.current;
+    if (!note || deletingRef.current) return;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+    if (savePromiseRef.current) await savePromiseRef.current;
+    deletingRef.current = true;
+    setDeleting(true);
+    setNoteError("");
+    try {
+      await invoke("delete_note", { id: note.id });
+      if (!mountedRef.current) return;
+      const remaining = notes.filter((item) => item.id !== note.id);
+      setNotes(remaining);
+      setActiveNote(null);
+      setDictationState("idle");
+      dirtyRef.current = false;
+      setSelectedId(null);
+      setConfirmDelete(false);
+      setDetailOpen(false);
+      if (remaining[0]) {
+        void openNote(remaining[0].id);
+      } else {
+        window.requestAnimationFrame(() => newButtonRef.current?.focus());
+      }
+    } catch (error) {
+      if (mountedRef.current) setNoteError(String(error));
+    } finally {
+      deletingRef.current = false;
+      if (mountedRef.current) setDeleting(false);
+    }
+  };
+
+  dictationRef.current = (payload) => {
+    const note = activeNoteRef.current;
+    if (!note || payload.note_id !== note.id) return;
+    setDictationState("idle");
+    const textarea = bodyRef.current;
+    const start = textarea?.selectionStart ?? note.body.length;
+    const end = textarea?.selectionEnd ?? start;
+    const inserted = insertNoteDictation(note.body, payload.text, start, end);
+    if (inserted.body === note.body) return;
+    pendingCursorRef.current = { noteId: note.id, cursor: inserted.cursor };
+    updateDraft({ body: inserted.body });
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
+    invoke<NoteSummary[]>("list_notes")
+      .then(async (items) => {
+        if (cancelled) return;
+        const ordered = sortNotes(items);
+        setNotes(ordered);
+        if (!ordered[0]) return;
+        setSelectedId(ordered[0].id);
+        setNoteLoading(true);
+        const note = await invoke<Note>("read_note", { id: ordered[0].id });
+        if (cancelled) return;
+        setActiveNote(note);
+        setDictationState("idle");
+        setSaveState("saved");
+      })
+      .catch((error) => {
+        if (!cancelled) setNoteError(String(error));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setListLoading(false);
+          setNoteLoading(false);
+        }
+      });
+
+    const unlisteners = [
+      listen<NoteEventPayload>("localflow://note-dictation", (event) => {
+        dictationRef.current(event.payload);
+      }),
+      listen<NoteEventPayload>("localflow://note-error", (event) => {
+        if (event.payload.note_id !== activeNoteRef.current?.id) return;
+        setDictationState("idle");
+        setNoteError(event.payload.text);
+      }),
+      listen<NoteDictationStatePayload>("localflow://note-dictation-state", (event) => {
+        if (event.payload.note_id !== activeNoteRef.current?.id) return;
+        setDictationState(event.payload.state);
+        if (event.payload.state !== "idle") setNoteError("");
+      }),
+    ];
+
+    const flushOnBlur = () => void persistRef.current();
+    const flushWhenHidden = () => {
+      if (document.visibilityState === "hidden") void persistRef.current();
+    };
+    window.addEventListener("blur", flushOnBlur);
+    document.addEventListener("visibilitychange", flushWhenHidden);
+
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      const noteId = activeNoteRef.current?.id;
+      if (noteId) invoke("set_note_field_active", { noteId, active: false }).catch(() => undefined);
+      void persistRef.current();
+      window.removeEventListener("blur", flushOnBlur);
+      document.removeEventListener("visibilitychange", flushWhenHidden);
+      unlisteners.forEach((promise) => promise.then((unlisten) => unlisten()));
+    };
+  }, []);
+
+  useEffect(() => {
+    const pending = pendingCursorRef.current;
+    if (!pending || pending.noteId !== activeNote?.id) return;
+    pendingCursorRef.current = null;
+    bodyRef.current?.focus();
+    bodyRef.current?.setSelectionRange(pending.cursor, pending.cursor);
+  }, [activeNote?.body, activeNote?.id]);
+
+  useEffect(() => {
+    if (!active) return;
+    const handleKeyboard = (event: KeyboardEvent) => {
+      if (!event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        void createRef.current();
+      } else if (event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", handleKeyboard);
+    return () => window.removeEventListener("keydown", handleKeyboard);
+  }, [active]);
+
+  useEffect(() => {
+    if (active) return;
+    setConfirmDelete(false);
+    setDictationState("idle");
+    const noteId = activeNoteRef.current?.id;
+    if (noteId) invoke("set_note_field_active", { noteId, active: false }).catch(() => undefined);
+    void persistRef.current();
+  }, [active]);
+
+  useEffect(() => {
+    if (!active || !createRequested || listLoading) return;
+    onCreateHandled();
+    void createRef.current();
+  }, [active, createRequested, listLoading, onCreateHandled]);
+
+  const filteredNotes = useMemo(() => {
+    const query = searchQuery.trim().toLocaleLowerCase();
+    if (!query) return notes;
+    return notes.filter((note) =>
+      `${note.title} ${note.preview}`.toLocaleLowerCase().includes(query),
+    );
+  }, [notes, searchQuery]);
+
+  const wordCount = activeNote?.body.trim()
+    ? activeNote.body.trim().split(/\s+/).length
+    : 0;
+  const saveLabel =
+    saveState === "saving"
+      ? "Saving…"
+      : saveState === "unsaved"
+        ? "Unsaved changes"
+        : saveState === "error"
+          ? "Not saved"
+          : "Saved locally";
+  const footerStatus =
+    dictationState === "listening"
+      ? "Listening…"
+      : dictationState === "transcribing"
+        ? "Transcribing…"
+        : saveLabel;
+
+  return (
+    <section
+      className={`settingsPage notesPage ${detailOpen ? "detailOpen" : ""}`}
+      aria-labelledby="notes-heading"
+      hidden={!active}
+    >
+      <header className="notesToolbar">
+        <div className="notesHeading">
+          <h1 id="notes-heading">Notes</h1>
+          <p>Private notes stored on this Mac.</p>
+        </div>
+        <div className="noteSearch">
+          <Search size={15} aria-hidden="true" />
+          <label className="srOnly" htmlFor="note-search">Search notes</label>
+          <input
+            id="note-search"
+            ref={searchRef}
+            type="search"
+            aria-keyshortcuts="Meta+F"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            placeholder="Search notes"
+          />
+          {searchQuery && (
+            <button type="button" aria-label="Clear note search" onClick={() => setSearchQuery("")}>
+              <X size={13} />
+            </button>
+          )}
+        </div>
+        <button
+          ref={newButtonRef}
+          className="primaryButton notesNewButton"
+          type="button"
+          aria-keyshortcuts="Meta+N"
+          title="New note (Command-N)"
+          disabled={creating}
+          onClick={() => void createRef.current()}
+        >
+          <Plus size={15} aria-hidden="true" />
+          {creating ? "Creating…" : "New note"}
+        </button>
+      </header>
+
+      <div className="notesWorkspace">
+        <aside className="noteListPane" aria-label="Notes list">
+          <div className="noteListMeta">
+            <span>{searchQuery ? `${filteredNotes.length} found` : `${notes.length} ${notes.length === 1 ? "note" : "notes"}`}</span>
+            <kbd>⌘F</kbd>
+          </div>
+          {listLoading ? (
+            <div className="notesPaneMessage" role="status">Loading notes…</div>
+          ) : filteredNotes.length ? (
+            <ul className="noteList">
+              {filteredNotes.map((note) => (
+                <li key={note.id}>
+                  <button
+                    type="button"
+                    className="noteListRow"
+                    aria-current={selectedId === note.id ? "true" : undefined}
+                    aria-label={`${displayNoteTitle(note)}, updated ${formatHistoryTime(note.updated_at)}`}
+                    onClick={() => void openNote(note.id)}
+                  >
+                    <strong>{displayNoteTitle(note)}</strong>
+                    <span>{note.preview || "Empty note"}</span>
+                    <time>{formatHistoryTime(note.updated_at)}</time>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="notesPaneMessage">
+              <NotebookPen size={18} aria-hidden="true" />
+              <strong>{searchQuery ? "No matching notes" : "No notes yet"}</strong>
+              <span>{searchQuery ? "Try a different search." : "Create a note and dictate directly into it."}</span>
+            </div>
+          )}
+        </aside>
+
+        <section className="noteEditorPane" aria-label="Note editor">
+          {noteLoading ? (
+            <div className="noteEditorMessage" role="status">Opening note…</div>
+          ) : activeNote ? (
+            <>
+              <header className="noteEditorHeader">
+                <button
+                  className="noteBackButton"
+                  type="button"
+                  aria-label="Back to notes list"
+                  onClick={() => setDetailOpen(false)}
+                >
+                  <ArrowLeft size={16} />
+                </button>
+                <input
+                  className="noteTitleInput"
+                  type="text"
+                  aria-label="Note title"
+                  value={activeNote.title}
+                  placeholder="Untitled note"
+                  onChange={(event) => updateDraft({ title: event.target.value })}
+                  onBlur={() => void persistRef.current()}
+                />
+                {confirmDelete ? (
+                  <div className="noteDeleteConfirm" role="group" aria-label="Confirm note deletion">
+                    <button className="textButton" type="button" onClick={() => setConfirmDelete(false)}>Cancel</button>
+                    <button className="dangerButton" type="button" disabled={deleting} onClick={() => void deleteActiveNote()}>{deleting ? "Deleting…" : "Delete"}</button>
+                  </div>
+                ) : (
+                  <button
+                    className="noteDeleteButton"
+                    type="button"
+                    aria-label={`Delete ${displayNoteTitle(activeNote)}`}
+                    title="Delete note"
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                )}
+              </header>
+              <textarea
+                ref={bodyRef}
+                className="noteBody"
+                aria-label="Note text"
+                value={activeNote.body}
+                onChange={(event) => updateDraft({ body: event.target.value })}
+                onFocus={() => invoke("set_note_field_active", { noteId: activeNote.id, active: true }).catch(() => undefined)}
+                onBlur={() => {
+                  invoke("set_note_field_active", { noteId: activeNote.id, active: false }).catch(() => undefined);
+                  void persistRef.current();
+                }}
+                onKeyDown={(event) => {
+                  if (event.altKey && event.code === "Space") {
+                    event.preventDefault();
+                    void persistRef.current();
+                  }
+                }}
+                placeholder="Start writing, or hold Option + Space to dictate…"
+                spellCheck
+              />
+              <footer className="noteEditorFooter">
+                <span>{wordCount} {wordCount === 1 ? "word" : "words"}</span>
+                {noteError ? <span className="noteSaveError" role="alert">{noteError}</span> : <span />}
+                <span
+                  className={`noteSaveStatus ${dictationState !== "idle" ? "dictating" : saveState}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {footerStatus}
+                </span>
+              </footer>
+            </>
+          ) : (
+            <div className="noteEditorMessage">
+              <NotebookPen size={22} aria-hidden="true" />
+              <strong>Select a note</strong>
+              <span>Choose a note from the list or create a new one.</span>
+              {noteError && <span className="noteSaveError" role="alert">{noteError}</span>}
+            </div>
+          )}
+        </section>
+      </div>
+    </section>
+  );
 }
 
 function App() {
@@ -183,9 +795,13 @@ function App() {
   const [testText, setTestText] = useState("");
   const [testError, setTestError] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
-  const [panelRevision, setPanelRevision] = useState(0);
   const [panelClosing, setPanelClosing] = useState(false);
+  const [noteCreateRequested, setNoteCreateRequested] = useState(false);
+  const [notesVisited, setNotesVisited] = useState(false);
   const audioTarget = useRef(0);
+  const settingsPageRef = useRef<SettingsPage>("dictation");
+  const historyLoadedRef = useRef(false);
+  const historyRequestRef = useRef<Promise<void> | null>(null);
 
   const refreshSnapshot = () =>
     invoke<AppSnapshot>("get_app_snapshot").then((snapshot) => {
@@ -204,14 +820,19 @@ function App() {
 
   const refreshHistory = () => {
     if (isOverlayWindow) return Promise.resolve();
+    if (historyRequestRef.current) return historyRequestRef.current;
     setHistoryLoading(true);
-    return invoke<TranscriptHistoryEntry[]>("read_transcript_history", { limit: 30 })
+    const request = invoke<TranscriptHistoryEntry[]>("read_transcript_history", { limit: 30 })
       .then((entries) => {
-        setTranscriptHistory(
-          [...entries].sort((left, right) => right.timestamp - left.timestamp).slice(0, 30),
-        );
+        historyLoadedRef.current = true;
+        setTranscriptHistory(entries.slice(0, 30));
       })
-      .finally(() => setHistoryLoading(false));
+      .finally(() => {
+        historyRequestRef.current = null;
+        setHistoryLoading(false);
+      });
+    historyRequestRef.current = request;
+    return request;
   };
 
   const refreshAdaptiveVocabulary = () => {
@@ -219,6 +840,17 @@ function App() {
     return invoke<AdaptiveVocabularyPayload>("read_adaptive_vocabulary").then((payload) => {
       setLearnedTerms(payload.learned_terms);
     });
+  };
+
+  const openSettingsPage = (page: SettingsPage) => {
+    settingsPageRef.current = page;
+    setSettingsPage(page);
+    if (page === "notes") setNotesVisited(true);
+    if ((page === "dictation" || page === "history") && !historyLoadedRef.current) {
+      refreshHistory().catch(() => undefined);
+    }
+    if (page === "vocabulary") refreshAdaptiveVocabulary().catch(() => undefined);
+    if (page === "diagnostics") refreshDiagnostics().catch(() => undefined);
   };
 
   const appendTestDictation = (text: string) => {
@@ -258,11 +890,19 @@ function App() {
         setPartial(event.payload.text);
       }),
       listen<{ text: string }>("localflow://final", (event) => {
-        if (isOverlayWindow) {
-          setPartial(event.payload.text);
-        } else {
-          refreshHistory().catch(() => undefined);
-        }
+        if (isOverlayWindow) setPartial(event.payload.text);
+      }),
+      listen<TranscriptHistoryEntry>("localflow://history-appended", (event) => {
+        if (isOverlayWindow) return;
+        setTranscriptHistory((current) =>
+          [
+            event.payload,
+            ...current.filter(
+              (entry) =>
+                entry.timestamp !== event.payload.timestamp || entry.text !== event.payload.text,
+            ),
+          ].slice(0, 30),
+        );
       }),
       listen<{ text: string }>("localflow://test-dictation", (event) => {
         if (!isOverlayWindow) appendTestDictation(event.payload.text);
@@ -279,14 +919,25 @@ function App() {
           setView("bubble");
         } else if (event.payload !== "bubble") {
           setPanelClosing(false);
-          setPanelRevision((revision) => revision + 1);
           setView(event.payload);
           if (event.payload === "diagnostics") {
-            refreshDiagnostics().catch(() => undefined);
-            refreshHistory().catch(() => undefined);
-            refreshAdaptiveVocabulary().catch(() => undefined);
+            const page = settingsPageRef.current;
+            if (page === "dictation" || page === "history") {
+              if (!historyLoadedRef.current) refreshHistory().catch(() => undefined);
+            } else if (page === "vocabulary") {
+              refreshAdaptiveVocabulary().catch(() => undefined);
+            } else if (page === "diagnostics") {
+              refreshDiagnostics().catch(() => undefined);
+            }
           }
         }
+      }),
+      listen<SettingsPage>("localflow://open-settings-page", (event) => {
+        if (isOverlayWindow) return;
+        const page = event.payload;
+        if (!["dictation", "notes", "history", "vocabulary", "diagnostics"].includes(page)) return;
+        openSettingsPage(page);
+        if (page === "notes") setNoteCreateRequested(true);
       }),
       listen<AppSettings>("localflow://settings", (event) => {
         setSettings(event.payload);
@@ -303,11 +954,6 @@ function App() {
         message: "Could not load LocalFlow settings.",
       });
     });
-    if (!isOverlayWindow) {
-      refreshHistory().catch(() => undefined);
-      refreshAdaptiveVocabulary().catch(() => undefined);
-    }
-
     return () => {
       if (!isOverlayWindow) setTestFieldActive(false);
       unlisteners.forEach((promise) => {
@@ -317,9 +963,9 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const isTransient = ["inserted", "copied", "error"].includes(status.state);
+    const isTransient = ["copied", "error"].includes(status.state);
     if (isTransient && isOverlayWindow) {
-      const delay = status.state === "inserted" ? 1100 : status.state === "copied" ? 3200 : 4200;
+      const delay = status.state === "copied" ? 3200 : 4200;
       const timer = window.setTimeout(() => {
         setStatus(idlePayload);
         setPartial("");
@@ -349,6 +995,9 @@ function App() {
   }, [status.state]);
 
   useEffect(() => {
+    if (isOverlayWindow) return;
+
+    let timer: number | null = null;
     const refreshPermissions = () => {
       invoke<PermissionStatus>("check_permissions")
         .then((next) => {
@@ -362,10 +1011,29 @@ function App() {
         })
         .catch(() => undefined);
     };
-    refreshPermissions();
-    const timer = window.setInterval(refreshPermissions, 2000);
-    return () => window.clearInterval(timer);
-  }, []);
+
+    const stopPolling = () => {
+      if (timer !== null) window.clearInterval(timer);
+      timer = null;
+    };
+    const startPolling = () => {
+      stopPolling();
+      refreshPermissions();
+      if (view === "onboarding" || !permissions.accessibility) {
+        timer = window.setInterval(refreshPermissions, 2000);
+      }
+    };
+    const handleBlur = () => stopPolling();
+
+    if (document.hasFocus()) startPolling();
+    window.addEventListener("focus", startPolling);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      stopPolling();
+      window.removeEventListener("focus", startPolling);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [isOverlayWindow, permissions.accessibility, view]);
 
   useEffect(() => {
     if (view === "diagnostics") {
@@ -391,16 +1059,7 @@ function App() {
   const closePanel = () => {
     if (panelClosing) return;
     setPanelClosing(true);
-    window.setTimeout(() => {
-      invoke("close_panel").catch(() => setPanelClosing(false));
-    }, 140);
-  };
-
-  const openSettingsPage = (page: SettingsPage) => {
-    setSettingsPage(page);
-    if (page === "history") refreshHistory().catch(() => undefined);
-    if (page === "vocabulary") refreshAdaptiveVocabulary().catch(() => undefined);
-    if (page === "diagnostics") refreshDiagnostics().catch(() => undefined);
+    invoke("close_panel").catch(() => setPanelClosing(false));
   };
 
   const historyRows = (entries: TranscriptHistoryEntry[], compact = false) => (
@@ -431,7 +1090,6 @@ function App() {
     return (
       <main
         className={`panelShell ${panelClosing ? "closing" : ""}`}
-        key={`onboarding-${panelRevision}`}
       >
         <section className="panel onboardingPanel">
           <header className="productHeader" onMouseDown={startDragging}>
@@ -526,6 +1184,7 @@ function App() {
     const data = diagnostics;
     const pageLabels: Record<SettingsPage, string> = {
       dictation: "General",
+      notes: "Notes",
       history: "History",
       vocabulary: "Vocabulary",
       diagnostics: "Diagnostics",
@@ -534,7 +1193,6 @@ function App() {
     return (
       <main
         className={`panelShell ${panelClosing ? "closing" : ""}`}
-        key={`diagnostics-${panelRevision}`}
       >
         <section className="panel settingsPanel">
           <header className="productHeader" onMouseDown={startDragging}>
@@ -548,8 +1206,9 @@ function App() {
           <div className="settingsFrame">
             <aside className="settingsSidebar" aria-label="Settings navigation">
               <nav>
-                <span className="navLabel">Settings</span>
+                <span className="navLabel">Workspace</span>
                 <button className="navItem" aria-current={settingsPage === "dictation" ? "page" : undefined} onClick={() => openSettingsPage("dictation")}><Keyboard size={16} /><span>General</span></button>
+                <button className="navItem" aria-current={settingsPage === "notes" ? "page" : undefined} onClick={() => openSettingsPage("notes")}><NotebookPen size={16} /><span>Notes</span></button>
                 <button className="navItem" aria-current={settingsPage === "history" ? "page" : undefined} onClick={() => openSettingsPage("history")}><FileText size={16} /><span>History</span></button>
                 <button className="navItem" aria-current={settingsPage === "vocabulary" ? "page" : undefined} onClick={() => openSettingsPage("vocabulary")}><BookOpenText size={16} /><span>Vocabulary</span></button>
                 <button className="navItem" aria-current={settingsPage === "diagnostics" ? "page" : undefined} onClick={() => openSettingsPage("diagnostics")}><Settings size={16} /><span>Diagnostics</span></button>
@@ -560,7 +1219,7 @@ function App() {
               </div>
             </aside>
 
-            <div className="settingsContent">
+            <div className={`settingsContent ${settingsPage === "notes" ? "notesContent" : ""}`}>
               {settingsPage === "dictation" && (
                 <section className="settingsPage">
                   <header className="pageHeader"><h1>General</h1><p>Shortcut, startup, and local dictation behavior.</p></header>
@@ -588,7 +1247,6 @@ function App() {
                           onChange={(event) =>
                             invoke<AppSnapshot>("set_launch_at_login", { enabled: event.target.checked })
                               .then((snapshot) => { setSettings(snapshot.settings); setPermissions(snapshot.permissions); })
-                              .then(refreshDiagnostics)
                           }
                         />
                       </label>
@@ -645,6 +1303,14 @@ function App() {
                     <button className="textButton" onClick={() => invoke("open_onboarding")}>Run setup again</button>
                   </div>
                 </section>
+              )}
+
+              {notesVisited && (
+                <NotesPage
+                  active={settingsPage === "notes"}
+                  createRequested={noteCreateRequested}
+                  onCreateHandled={() => setNoteCreateRequested(false)}
+                />
               )}
 
               {settingsPage === "history" && (

@@ -59,6 +59,21 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
+button:disabled {
+  cursor: default;
+  opacity: 0.48;
+}
+
+.srOnly {
+  width: 1px;
+  height: 1px;
+  position: absolute;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* Shared identity */
 
 .localFlowMark {
@@ -147,7 +162,6 @@ summary:focus-visible {
   color: rgba(255, 255, 255, 0.96);
   background: rgba(22, 22, 21, 0.97);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-  backdrop-filter: blur(18px);
   cursor: grab;
   user-select: none;
   animation: hudIn 150ms ease-out both;
@@ -724,7 +738,13 @@ textarea:focus,
   overflow-y: auto;
   padding: 27px 32px 34px;
   background: var(--canvas);
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
+}
+
+.settingsContent.notesContent {
+  overflow: hidden;
+  padding: 0;
+  scroll-behavior: auto;
 }
 
 .settingsPage {
@@ -808,6 +828,397 @@ textarea:focus,
 
 .contentSection {
   margin-top: 24px;
+}
+
+/* Notes workspace */
+
+.notesPage {
+  height: 100%;
+  max-width: none;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  margin: 0;
+  animation: none;
+  background: var(--surface);
+}
+
+.notesToolbar {
+  min-height: 66px;
+  display: grid;
+  grid-template-columns: minmax(126px, 1fr) minmax(170px, 240px) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px 10px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.notesHeading {
+  min-width: 0;
+}
+
+.notesHeading h1 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.notesHeading p {
+  overflow: hidden;
+  margin: 2px 0 0;
+  color: var(--ink-tertiary);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteSearch {
+  height: 34px;
+  display: grid;
+  grid-template-columns: 17px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  color: var(--ink-tertiary);
+  background: var(--surface-subtle);
+}
+
+.noteSearch:focus-within {
+  border-color: var(--ink-secondary);
+  box-shadow: 0 0 0 2px var(--focus);
+}
+
+.noteSearch input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+  background: transparent;
+  font-size: 12px;
+}
+
+.noteSearch input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.noteSearch button {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 5px;
+  color: var(--ink-tertiary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.noteSearch button:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.notesNewButton {
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.notesWorkspace {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  background: var(--surface);
+}
+
+.noteListPane {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: 38px minmax(0, 1fr);
+  border-right: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+.noteListMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 11px 0 13px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-tertiary);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.noteListMeta kbd {
+  min-width: 0;
+  height: 20px;
+  padding: 0 5px;
+  border-bottom-width: 1px;
+  border-radius: 4px;
+  color: var(--ink-tertiary);
+  font-size: 9px;
+}
+
+.noteList {
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 5px;
+  list-style: none;
+  overscroll-behavior: contain;
+}
+
+.noteList li + li {
+  margin-top: 2px;
+}
+
+.noteListRow {
+  width: 100%;
+  min-height: 68px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  color: var(--ink);
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+}
+
+.noteListRow:hover {
+  background: var(--surface-hover);
+}
+
+.noteListRow[aria-current="true"] {
+  background: color-mix(in srgb, var(--ink) 9%, var(--surface));
+}
+
+.noteListRow strong {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteListRow > span {
+  min-width: 0;
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteListRow time {
+  color: var(--ink-tertiary);
+  font-size: 9px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.notesPaneMessage,
+.noteEditorMessage {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 24px;
+  color: var(--ink-tertiary);
+  text-align: center;
+  font-size: 12px;
+}
+
+.notesPaneMessage strong,
+.noteEditorMessage strong {
+  margin-top: 3px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.notesPaneMessage span,
+.noteEditorMessage span {
+  max-width: 230px;
+  line-height: 1.45;
+}
+
+.noteEditorPane {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: 52px minmax(0, 1fr) 32px;
+  background: var(--surface);
+}
+
+.noteEditorMessage {
+  grid-row: 1 / -1;
+}
+
+.noteEditorHeader {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px 7px 15px;
+  border-bottom: 1px solid var(--line);
+}
+
+.noteBackButton,
+.noteDeleteButton {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--ink-tertiary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.noteBackButton {
+  display: none;
+}
+
+.noteBackButton:hover,
+.noteDeleteButton:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.noteDeleteButton:hover {
+  color: var(--danger);
+}
+
+.noteTitleInput {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+  background: transparent;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.noteTitleInput::placeholder {
+  color: var(--ink-tertiary);
+}
+
+.noteTitleInput:focus-visible {
+  outline: 0;
+  box-shadow: inset 0 -1px var(--line-strong);
+}
+
+.noteDeleteConfirm {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.dangerButton {
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, var(--line));
+  border-radius: 6px;
+  color: var(--danger);
+  background: var(--danger-surface);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dangerButton:hover {
+  border-color: var(--danger);
+}
+
+.noteBody {
+  width: 100%;
+  min-height: 0;
+  height: 100%;
+  resize: none;
+  padding: 18px 20px 26px;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 1.65;
+  transition: none;
+}
+
+.noteBody:focus,
+.noteBody:focus-visible {
+  border: 0;
+  outline: 0;
+  box-shadow: inset 2px 0 var(--line-strong);
+}
+
+.noteEditorFooter {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-tertiary);
+  background: var(--surface-subtle);
+  font-size: 10px;
+}
+
+.noteSaveError {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--danger);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.noteSaveStatus {
+  justify-self: end;
+  white-space: nowrap;
+}
+
+.noteSaveStatus.unsaved,
+.noteSaveStatus.saving {
+  color: var(--ink-secondary);
+}
+
+.noteSaveStatus.dictating {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.noteSaveStatus.error {
+  color: var(--danger);
 }
 
 .historyPreview {
@@ -1294,4 +1705,39 @@ pre {
   .settingsFrame { grid-template-columns: 154px minmax(0, 1fr); }
   .settingsContent { padding: 24px 22px 30px; }
   .onboardingContent { padding-right: 28px; padding-left: 28px; }
+
+  .settingsContent.notesContent { padding: 0; }
+
+  .notesToolbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-left: 14px;
+  }
+
+  .noteSearch {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .notesPage.detailOpen .noteSearch {
+    display: none;
+  }
+
+  .notesWorkspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .noteListPane,
+  .noteEditorPane {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .notesPage:not(.detailOpen) .noteEditorPane,
+  .notesPage.detailOpen .noteListPane {
+    display: none;
+  }
+
+  .noteBackButton {
+    display: grid;
+  }
 }

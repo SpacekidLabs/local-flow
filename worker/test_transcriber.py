@@ -56,6 +56,7 @@ class TranscriberTests(unittest.TestCase):
         sequence: int = 1,
         delete_after: bool = True,
         hotwords: str | None = None,
+        context: str | None = None,
     ) -> transcriber.WorkerCommand:
         path.write_bytes(b"audio")
         return transcriber.WorkerCommand(
@@ -65,6 +66,7 @@ class TranscriberTests(unittest.TestCase):
             path=path,
             delete_after=delete_after,
             hotwords=hotwords,
+            context=context,
         )
 
     def test_cleanup_preserves_model_casing_and_punctuation(self) -> None:
@@ -91,6 +93,16 @@ class TranscriberTests(unittest.TestCase):
 
         self.assertEqual(transcriber.combine_hotwords(environment, None), environment)
         self.assertEqual(transcriber.combine_hotwords(None, command), command)
+
+    def test_context_is_printable_normalized_and_keeps_recent_suffix(self) -> None:
+        self.assertEqual(
+            transcriber.sanitize_context("  Earlier\ncontext\x00 current\tphrase  "),
+            "Earlier context current phrase",
+        )
+        long_context = "discarded " + ("x" * (transcriber.MAX_CONTEXT_CHARS + 10))
+        sanitized = transcriber.sanitize_context(long_context)
+        self.assertEqual(sanitized, "x" * transcriber.MAX_CONTEXT_CHARS)
+        self.assertIsNone(transcriber.sanitize_context(" \n\t "))
 
     def test_hotword_merge_prioritizes_manual_terms_without_splitting(self) -> None:
         primary_manual_term = "m" * 490
@@ -120,7 +132,9 @@ class TranscriberTests(unittest.TestCase):
 
     def test_transcribe_uses_consistent_fast_vad_configuration(self) -> None:
         model = FakeModel()
-        result = transcriber.transcribe(model, Path("sample.wav"), "LocalFlow")
+        result = transcriber.transcribe(
+            model, Path("sample.wav"), "LocalFlow", "Previous sentence."
+        )
 
         self.assertEqual(result.text, "iPhone ships? eBay stays.")
         self.assertEqual(result.speech_seconds, 2.25)
@@ -133,6 +147,34 @@ class TranscriberTests(unittest.TestCase):
         self.assertTrue(kwargs["vad_filter"])
         self.assertEqual(kwargs["vad_parameters"], transcriber.VAD_PARAMETERS)
         self.assertEqual(kwargs["hotwords"], "LocalFlow")
+        self.assertEqual(kwargs["initial_prompt"], "Previous sentence.")
+
+    def test_model_warmup_forces_a_short_decoder_pass(self) -> None:
+        model = FakeModel()
+
+        with mock.patch.dict(transcriber.os.environ, {}, clear=True):
+            self.assertTrue(transcriber.warm_up_model(model))
+
+        self.assertEqual(len(model.calls), 1)
+        audio, kwargs = model.calls[0]
+        self.assertEqual(audio.shape, (transcriber.WARMUP_SAMPLES,))
+        self.assertEqual(audio.dtype, transcriber.np.float32)
+        self.assertFalse(kwargs["vad_filter"])
+        self.assertEqual(kwargs["beam_size"], 1)
+        self.assertEqual(kwargs["best_of"], 1)
+        self.assertEqual(kwargs["temperature"], 0.0)
+        self.assertFalse(kwargs["condition_on_previous_text"])
+        self.assertTrue(kwargs["without_timestamps"])
+
+    def test_model_warmup_can_be_disabled(self) -> None:
+        model = FakeModel()
+
+        with mock.patch.dict(
+            transcriber.os.environ, {"LOCALFLOW_SKIP_WARMUP": "1"}, clear=True
+        ):
+            self.assertFalse(transcriber.warm_up_model(model))
+
+        self.assertEqual(model.calls, [])
 
     def test_scheduler_keeps_only_latest_partial_and_rejects_old_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -218,7 +260,11 @@ class TranscriberTests(unittest.TestCase):
             root = Path(directory)
             scheduler = transcriber.CommandScheduler()
             command = self.command(
-                root / "partial.wav", recording_id=7, sequence=12, hotwords="OpenAI"
+                root / "partial.wav",
+                recording_id=7,
+                sequence=12,
+                hotwords="OpenAI",
+                context="Previous sentence.",
             )
             scheduler.submit(command)
             in_flight = scheduler.next()
@@ -238,6 +284,9 @@ class TranscriberTests(unittest.TestCase):
             self.assertIn("decode_ms", reply)
             self.assertEqual(reply["speech_seconds"], 2.25)
             self.assertEqual(model.calls[0][1]["hotwords"], "OpenAI, LocalFlow")
+            self.assertEqual(
+                model.calls[0][1]["initial_prompt"], "Previous sentence."
+            )
 
     def test_audio_is_deleted_in_finally_after_decoder_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -262,7 +311,7 @@ class TranscriberTests(unittest.TestCase):
             self.assertIn("decode_ms", replies[0])
             self.assertIn("speech_seconds", replies[0])
 
-    def test_parse_command_accepts_seq_alias_and_command_hotwords(self) -> None:
+    def test_parse_command_accepts_seq_alias_hotwords_and_prompt(self) -> None:
         command = transcriber.parse_command(
             {
                 "type": "partial",
@@ -270,12 +319,14 @@ class TranscriberTests(unittest.TestCase):
                 "seq": 9,
                 "path": "/tmp/example.wav",
                 "hotwords": " LocalFlow\nOpenAI ",
+                "prompt": " Previous\n sentence. ",
             },
             fallback_sequence=1,
         )
         self.assertEqual(command.sequence, 9)
         self.assertEqual(command.recording_id, 4)
         self.assertEqual(command.hotwords, "LocalFlow OpenAI")
+        self.assertEqual(command.context, "Previous sentence.")
 
 
 if __name__ == "__main__":
