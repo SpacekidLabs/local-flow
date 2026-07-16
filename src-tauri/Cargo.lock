@@ -1971,6 +1971,7 @@ dependencies = [
  "global-hotkey",
  "hex",
  "hound",
+ "objc2",
  "objc2-app-kit",
  "serde",
  "serde_json",

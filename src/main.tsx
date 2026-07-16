@@ -852,6 +852,9 @@ function IdleQuickActions({
   const activePointer = useRef<number | null>(null);
   const keyboardHolding = useRef(false);
   const holdingRef = useRef(false);
+  const expandedRef = useRef(false);
+  const openingUntil = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   const clearCollapseTimer = () => {
     if (collapseTimer.current !== null) window.clearTimeout(collapseTimer.current);
@@ -861,12 +864,22 @@ function IdleQuickActions({
   const openActions = () => {
     if (!idle) return;
     clearCollapseTimer();
+    if (expandedRef.current) return;
+    expandedRef.current = true;
+    openingUntil.current = window.performance.now() + 450;
     setExpanded(true);
-    invoke("expand_bubble").catch(() => undefined);
+    invoke("expand_bubble").catch((error) => {
+      console.error("Could not expand LocalFlow quick actions", error);
+      expandedRef.current = false;
+      openingUntil.current = 0;
+      setExpanded(false);
+    });
   };
 
   const collapseActions = (resize = true) => {
     clearCollapseTimer();
+    expandedRef.current = false;
+    openingUntil.current = 0;
     setExpanded(false);
     if (resize) invoke("collapse_bubble").catch(() => undefined);
   };
@@ -874,10 +887,15 @@ function IdleQuickActions({
   const scheduleCollapse = () => {
     clearCollapseTimer();
     if (!idle || holdingRef.current) return;
+    const transitionGrace = openingUntil.current - window.performance.now() + 350;
+    const delay = Math.max(700, transitionGrace);
     collapseTimer.current = window.setTimeout(() => {
       collapseTimer.current = null;
-      if (!holdingRef.current) collapseActions();
-    }, 700);
+      if (holdingRef.current) return;
+      const root = rootRef.current;
+      if (root?.matches(":hover") || root?.contains(document.activeElement)) return;
+      collapseActions();
+    }, delay);
   };
 
   const beginHolding = () => {
@@ -911,6 +929,8 @@ function IdleQuickActions({
   useEffect(() => {
     if (idle) return;
     clearCollapseTimer();
+    expandedRef.current = false;
+    openingUntil.current = 0;
     setExpanded(false);
   }, [idle]);
 
@@ -923,8 +943,10 @@ function IdleQuickActions({
 
   return (
     <div
+      ref={rootRef}
       className={`idleQuickActions ${idle ? "isIdle" : "isBusy"} ${expanded ? "isExpanded" : ""}`}
       onPointerEnter={openActions}
+      onPointerMove={openActions}
       onPointerLeave={scheduleCollapse}
       onFocusCapture={openActions}
       onBlurCapture={(event) => {

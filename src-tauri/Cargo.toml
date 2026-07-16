@@ -28,4 +28,5 @@ thiserror = "1"
 core-graphics = "0.23"
 core-foundation = "0.10"
 core-foundation-09 = { package = "core-foundation", version = "0.9" }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSTrackingArea", "NSView", "NSWindow"] }

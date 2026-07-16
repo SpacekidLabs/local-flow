@@ -25,8 +25,8 @@ use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size,
 };
 
-const BUBBLE_COMPACT_WIDTH: f64 = 44.0;
-const BUBBLE_COMPACT_HEIGHT: f64 = 28.0;
+const BUBBLE_COMPACT_WIDTH: f64 = 64.0;
+const BUBBLE_COMPACT_HEIGHT: f64 = 36.0;
 const BUBBLE_EXPANDED_WIDTH: f64 = 380.0;
 const BUBBLE_EXPANDED_HEIGHT: f64 = 72.0;
 const FIRST_PARTIAL_DELAY: Duration = Duration::from_millis(1150);
@@ -1390,6 +1390,8 @@ fn elevate_overlay_window(window: &tauri::WebviewWindow) {
         native_window.setCollectionBehavior(behavior);
         native_window.setHidesOnDeactivate(false);
         native_window.setCanHide(false);
+        native_window.setAcceptsMouseMovedEvents(true);
+        native_window.setIgnoresMouseEvents(false);
         native_window.setLevel(OVERLAY_WINDOW_LEVEL);
         native_window.orderFrontRegardless();
         debug_log(&format!(
@@ -1402,6 +1404,43 @@ fn elevate_overlay_window(window: &tauri::WebviewWindow) {
 
 #[cfg(not(target_os = "macos"))]
 fn elevate_overlay_window(_window: &tauri::WebviewWindow) {}
+
+#[cfg(target_os = "macos")]
+fn install_overlay_hover_tracking(app: &tauri::AppHandle) {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSTrackingArea, NSTrackingAreaOptions, NSView};
+
+    let Some(window) = app.get_webview_window("main") else {
+        debug_log("could not install overlay hover tracking: main window unavailable");
+        return;
+    };
+
+    let result = window.with_webview(|webview| unsafe {
+        let view: &NSView = &*webview.inner().cast();
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            view.bounds(),
+            options,
+            Some(view),
+            None,
+        );
+        view.addTrackingArea(&area);
+    });
+
+    match result {
+        Ok(()) => debug_log("installed always-active overlay hover tracking"),
+        Err(error) => debug_log(&format!(
+            "could not install overlay hover tracking: {error}"
+        )),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_overlay_hover_tracking(_app: &tauri::AppHandle) {}
 
 #[cfg(target_os = "macos")]
 fn animate_overlay_resize(window: &tauri::WebviewWindow, width: f64, height: f64) {
@@ -2348,6 +2387,7 @@ pub fn run() {
                 save_settings(&app_handle, &settings).map_err(setup_error)?;
             }
             app.manage(flow);
+            install_overlay_hover_tracking(&app_handle);
             show_bubble(&app_handle);
             if !load_settings(&app_handle).onboarding_completed {
                 show_panel(&app_handle, "onboarding");
