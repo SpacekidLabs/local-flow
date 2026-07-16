@@ -10,6 +10,7 @@ import {
   ClipboardCheck,
   Copy,
   FileText,
+  Eye,
   Keyboard,
   LockKeyhole,
   Mic,
@@ -57,6 +58,7 @@ type AppSettings = {
   log_retention_days: number;
   dictation_hotwords: string;
   adaptive_learning_enabled: boolean;
+  live_preview_enabled: boolean;
 };
 
 type AppSnapshot = {
@@ -79,6 +81,12 @@ type DiagnosticsPayload = AppSnapshot & {
 type TranscriptHistoryEntry = {
   timestamp: number;
   text: string;
+  raw_text?: string;
+};
+
+type FinalTranscriptPayload = {
+  text: string;
+  raw_text: string;
 };
 
 type LearnedTerm = {
@@ -128,6 +136,7 @@ const defaultSettings: AppSettings = {
   log_retention_days: 30,
   dictation_hotwords: "",
   adaptive_learning_enabled: true,
+  live_preview_enabled: false,
 };
 
 const defaultPermissions: PermissionStatus = {
@@ -785,6 +794,7 @@ function App() {
   const [status, setStatus] = useState<StatusPayload>(idlePayload);
   const [settingsPage, setSettingsPage] = useState<SettingsPage>("dictation");
   const [partial, setPartial] = useState("");
+  const [rawFinal, setRawFinal] = useState("");
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [permissions, setPermissions] = useState<PermissionStatus>(defaultPermissions);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
@@ -880,6 +890,7 @@ function App() {
         setStatus(event.payload);
         if (event.payload.state === "recording" && !event.payload.transcript) {
           setPartial("");
+          setRawFinal("");
         }
         if (event.payload.transcript) {
           setPartial(event.payload.transcript);
@@ -889,8 +900,11 @@ function App() {
         if (!isOverlayWindow) return;
         setPartial(event.payload.text);
       }),
-      listen<{ text: string }>("localflow://final", (event) => {
-        if (isOverlayWindow) setPartial(event.payload.text);
+      listen<FinalTranscriptPayload>("localflow://final", (event) => {
+        if (isOverlayWindow) {
+          setPartial(event.payload.text);
+          setRawFinal(event.payload.raw_text);
+        }
       }),
       listen<TranscriptHistoryEntry>("localflow://history-appended", (event) => {
         if (isOverlayWindow) return;
@@ -969,6 +983,7 @@ function App() {
       const timer = window.setTimeout(() => {
         setStatus(idlePayload);
         setPartial("");
+        setRawFinal("");
         invoke("collapse_bubble").catch(() => undefined);
       }, delay);
       return () => window.clearTimeout(timer);
@@ -1065,16 +1080,27 @@ function App() {
   const historyRows = (entries: TranscriptHistoryEntry[], compact = false) => (
     <div className={`historyList ${compact ? "historyPreviewList" : ""}`}>
       {entries.map((entry, index) => (
-        <button
-          className="historyRow"
-          key={`${entry.timestamp}-${index}`}
-          aria-label={`Copy dictation from ${formatHistoryTime(entry.timestamp)}`}
-          onClick={() => invoke("copy_text", { text: entry.text })}
-        >
-          <span className="historyText">{entry.text}</span>
-          <time className="historyTime">{formatHistoryTime(entry.timestamp)}</time>
-          <Copy size={15} aria-hidden="true" />
-        </button>
+        <div className="historyEntry" key={`${entry.timestamp}-${index}`}>
+          <button
+            className="historyRow"
+            aria-label={`Copy dictation from ${formatHistoryTime(entry.timestamp)}`}
+            onClick={() => invoke("copy_text", { text: entry.text })}
+          >
+            <span className="historyText">{entry.text}</span>
+            <time className="historyTime">{formatHistoryTime(entry.timestamp)}</time>
+            <Copy size={15} aria-hidden="true" />
+          </button>
+          {entry.raw_text && entry.raw_text !== entry.text && (
+            <button
+              className="rawTranscriptButton"
+              title="Copy the unpolished transcript"
+              aria-label={`Copy unpolished dictation from ${formatHistoryTime(entry.timestamp)}`}
+              onClick={() => invoke("copy_text", { text: entry.raw_text })}
+            >
+              Raw
+            </button>
+          )}
+        </div>
       ))}
     </div>
   );
@@ -1261,6 +1287,19 @@ function App() {
                             invoke<AppSnapshot>("set_transcript_logging", { enabled: event.target.checked })
                               .then((snapshot) => { setSettings(snapshot.settings); setPermissions(snapshot.permissions); })
                               .then(() => refreshHistory())
+                          }
+                        />
+                      </label>
+                      <label className="settingRow">
+                        <Eye size={17} />
+                        <span><strong>Live transcript preview</strong><small>Show changing words while you speak. Off keeps the final pass faster and calmer.</small></span>
+                        <input
+                          className="switch"
+                          type="checkbox"
+                          checked={settings.live_preview_enabled}
+                          onChange={(event) =>
+                            invoke<AppSnapshot>("set_live_preview", { enabled: event.target.checked })
+                              .then((snapshot) => { setSettings(snapshot.settings); setPermissions(snapshot.permissions); })
                           }
                         />
                       </label>
@@ -1497,7 +1536,11 @@ function App() {
                   );
                 })}
               </div>
-              <span className="liveWords">{partial.trim() || "Waiting for speech…"}</span>
+              <span className="liveWords">
+                {settings.live_preview_enabled
+                  ? partial.trim() || "Waiting for speech…"
+                  : "Final text appears when you release"}
+              </span>
             </div>
           ) : status.state === "transcribing" || status.state === "inserting" ? (
             <div className="processingLine">
@@ -1521,6 +1564,16 @@ function App() {
             onClick={() => invoke("open_diagnostics")}
           >
             <Settings size={17} />
+          </button>
+        )}
+        {rawFinal && partial && rawFinal !== partial && (
+          <button
+            className="pillRawButton"
+            title="Copy unpolished transcript"
+            aria-label="Copy unpolished transcript"
+            onClick={() => invoke("copy_text", { text: rawFinal })}
+          >
+            Raw
           </button>
         )}
         {(status.state === "copied" || status.state === "error" || status.state === "permission_needed") &&

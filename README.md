@@ -36,10 +36,12 @@ React floating bubble
 
 Rust handles the global hotkey, microphone recording, window visibility, worker
 process, clipboard fallback, and macOS Accessibility-driven paste simulation.
-The Python worker loads the model once, coalesces live partial requests, and
-runs a priority final pass on key release. Partial decoding uses only a bounded
-recent window so long dictations do not make every live update progressively
-more expensive.
+The Python worker loads the model once and runs an authoritative, higher-quality
+final pass on key release. Live preview is optional and off by default, which
+keeps changing partial text out of the way and leaves the decoder immediately
+available for the final pass. When enabled, partial decoding uses only a bounded
+recent window so long dictations do not make every update progressively more
+expensive.
 
 ## Requirements
 
@@ -139,10 +141,12 @@ currently focused app. If Accessibility permission is missing or paste fails,
 LocalFlow keeps the transcript in the floating bubble and leaves it on the
 clipboard.
 
-LocalFlow uses voice activity detection for both live and final decoding, so
-silence and background noise clear the live preview instead of being treated as
-speech. Partial and final results use the same deterministic decode settings to
-reduce text churn. Whisper's own casing and punctuation are preserved.
+LocalFlow uses voice activity detection so silence and background noise are not
+treated as speech. The final pass uses a wider local decoding beam than the
+optional live preview, then applies only conservative spacing, contraction, and
+sentence-casing cleanup. It does not rewrite wording or tone. Enable **Live
+transcript preview** in General if you prefer to see changing partial text while
+speaking.
 
 Add names, acronyms, and product terms under **Personal vocabulary** in the app
 settings. These hints are sent only to the local worker, and exact spellings are
@@ -152,7 +156,9 @@ transcript.
 Enable **Learn from corrections** to let repeated fixes become vocabulary hints
 automatically. Learned terms are reviewable and removable in Settings. Transcript
 history is still separately opt-in; when enabled, recent dictations appear in the
-main Settings panel rather than the diagnostics log.
+main Settings panel rather than the diagnostics log. If conservative cleanup
+changed a saved dictation, its unpolished local transcript remains available to
+copy from History.
 
 The **Try it here** fields in onboarding and Settings receive their transcript
 directly from LocalFlow, so testing dictation does not move, hide, or paste over

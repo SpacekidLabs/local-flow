@@ -52,6 +52,7 @@ VAD_PARAMETERS = {
     "speech_pad_ms": 200,
 }
 WARMUP_SAMPLES = 8_000
+FINAL_BEAM_SIZE = 5
 
 _EMIT_LOCK = threading.Lock()
 
@@ -98,6 +99,40 @@ def cleanup(text: str, final: bool | None = None) -> str:
 
     del final
     return normalize_spacing(text)
+
+
+def polish_final(text: str) -> str:
+    """Apply small, deterministic prose fixes without changing word choice.
+
+    The model remains the authority for the words themselves. This layer only
+    repairs spacing, common contraction joins, a standalone lowercase "i", and
+    sentence-start casing when the model returned an entirely lowercase word.
+    Product names with internal casing (for example eBay) are left untouched.
+    """
+
+    text = normalize_spacing(text)
+    if not text:
+        return text
+
+    text = re.sub(
+        r"\b([A-Za-z]+)\s+(['’])\s*(m|re|ve|ll|d|s|t)\b",
+        lambda match: f"{match.group(1)}{match.group(2)}{match.group(3)}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"(?<![\w'’])i(?![\w'’])", "I", text)
+
+    def capitalize_sentence_word(match: re.Match[str]) -> str:
+        prefix, word = match.groups()
+        if not word.islower():
+            return match.group(0)
+        return f"{prefix}{word[0].upper()}{word[1:]}"
+
+    return re.sub(
+        r"(^|[.!?]\s+)([a-z][A-Za-z]*)",
+        capitalize_sentence_word,
+        text,
+    )
 
 
 def _hotword_terms(value: Any) -> list[str]:
@@ -231,6 +266,7 @@ class WorkerCommand:
 @dataclass(frozen=True)
 class TranscriptionResult:
     text: str
+    raw_text: str
     decode_ms: float
     audio_seconds: float
     speech_seconds: float
@@ -420,13 +456,15 @@ def transcribe(
     path: Path,
     hotwords: str | None = None,
     context: str | None = None,
+    *,
+    final: bool = False,
 ) -> TranscriptionResult:
     started_at = time.perf_counter()
     segments_iter, info = model.transcribe(
         str(path),
         language="en",
         task="transcribe",
-        beam_size=1,
+        beam_size=FINAL_BEAM_SIZE if final else 1,
         best_of=1,
         vad_filter=True,
         vad_parameters=dict(VAD_PARAMETERS),
@@ -438,9 +476,10 @@ def transcribe(
     )
     segments = list(segments_iter)
     decode_ms = (time.perf_counter() - started_at) * 1000.0
-    text = apply_vocabulary(
-        cleanup(" ".join(segment.text for segment in segments)), hotwords
-    )
+    raw_text = cleanup(" ".join(segment.text for segment in segments))
+    text = apply_vocabulary(raw_text, hotwords)
+    if final:
+        text = polish_final(text)
 
     logprobs = [float(segment.avg_logprob) for segment in segments]
     no_speech_probs = [float(segment.no_speech_prob) for segment in segments]
@@ -448,6 +487,7 @@ def transcribe(
 
     return TranscriptionResult(
         text=text,
+        raw_text=raw_text,
         decode_ms=decode_ms,
         audio_seconds=float(info.duration),
         speech_seconds=float(info.duration_after_vad),
@@ -507,6 +547,7 @@ def process_command(
             command.path,
             combine_hotwords(ENV_HOTWORDS, command.hotwords),
             command.context,
+            final=command.kind == "final",
         )
         decode_ms = result.decode_ms
         speech_seconds = result.speech_seconds
@@ -520,6 +561,7 @@ def process_command(
             {
                 "type": command.kind,
                 "text": result.text,
+                "raw_text": result.raw_text if command.kind == "final" else None,
                 "recording_id": command.recording_id,
                 "sequence": command.sequence,
                 "queue_ms": round(queue_ms, 1),

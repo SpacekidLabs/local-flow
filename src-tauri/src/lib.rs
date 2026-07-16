@@ -53,9 +53,17 @@ struct TranscriptPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct FinalTranscriptPayload {
+    text: String,
+    raw_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TranscriptHistoryEntry {
     timestamp: u64,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +113,7 @@ struct AppSettings {
     log_retention_days: u32,
     dictation_hotwords: String,
     adaptive_learning_enabled: bool,
+    live_preview_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -116,6 +125,7 @@ impl Default for AppSettings {
             log_retention_days: 30,
             dictation_hotwords: String::new(),
             adaptive_learning_enabled: true,
+            live_preview_enabled: false,
         }
     }
 }
@@ -146,6 +156,7 @@ struct WorkerMessage {
     #[serde(rename = "type")]
     message_type: String,
     text: Option<String>,
+    raw_text: Option<String>,
     message: Option<String>,
     recording_id: Option<u64>,
     sequence: Option<u64>,
@@ -266,6 +277,7 @@ struct RecordingSession {
     hotwords: String,
     prompt: String,
     target: DictationTarget,
+    live_preview_enabled: bool,
     _stream: cpal::Stream,
 }
 
@@ -299,6 +311,7 @@ enum AudioCommand {
         id: u64,
         target: DictationTarget,
         prompt: String,
+        live_preview_enabled: bool,
     },
     Stop {
         app: tauri::AppHandle,
@@ -327,6 +340,7 @@ impl LocalFlow {
         let id = self.current_recording_id.fetch_add(1, Ordering::SeqCst);
         let target = self.active_dictation_target(&app);
         let prompt = recording_prompt(&app, &target);
+        let live_preview_enabled = load_settings(&app).live_preview_enabled;
         self.correction_generation.fetch_add(1, Ordering::SeqCst);
         debug_log(&format!("start_recording id={id} target={target:?}"));
         // Show feedback before cpal opens the microphone. Opening an input stream can take
@@ -351,6 +365,7 @@ impl LocalFlow {
                 id,
                 target,
                 prompt,
+                live_preview_enabled,
             })
             .map_err(|_| "Audio recorder thread is unavailable.".to_string())
     }
@@ -556,13 +571,20 @@ fn spawn_audio_thread(
                     id,
                     target,
                     prompt,
+                    live_preview_enabled,
                 }) => {
                     debug_log(&format!("audio thread start id={id} target={target:?}"));
                     if session.is_some() {
                         debug_log("audio thread ignored start because a session is active");
                         continue;
                     }
-                    match create_recording_session(id, &app, target.clone(), prompt) {
+                    match create_recording_session(
+                        id,
+                        &app,
+                        target.clone(),
+                        prompt,
+                        live_preview_enabled,
+                    ) {
                         Ok(new_session) => {
                             debug_log(&format!(
                                 "recording session started id={} sample_rate={}",
@@ -607,7 +629,7 @@ fn spawn_audio_thread(
                         }
                         // In-app fields receive only the authoritative final result.
                         // Decoding previews that are never rendered can otherwise delay it.
-                        if active.target.is_in_app() {
+                        if active.target.is_in_app() || !active.live_preview_enabled {
                             continue;
                         }
                         let delay = if partial_seq == 0 {
@@ -635,6 +657,7 @@ fn create_recording_session(
     app: &tauri::AppHandle,
     target: DictationTarget,
     prompt: String,
+    live_preview_enabled: bool,
 ) -> Result<RecordingSession, String> {
     let host = cpal::default_host();
     let device = host
@@ -705,6 +728,7 @@ fn create_recording_session(
         hotwords: recording_hotwords(app),
         prompt,
         target,
+        live_preview_enabled,
         _stream: stream,
     })
 }
@@ -953,6 +977,10 @@ fn handle_worker_message(
             };
 
             let text = message.text.unwrap_or_default();
+            let raw_text = message
+                .raw_text
+                .filter(|raw| !raw.trim().is_empty())
+                .unwrap_or_else(|| text.clone());
             debug_log(&format!("final text chars={}", text.chars().count()));
             if text.trim().is_empty() {
                 emit_target_error(
@@ -987,11 +1015,14 @@ fn handle_worker_message(
                 DictationTarget::External => {}
             }
 
-            maybe_log_transcript(app, &text);
+            maybe_log_transcript(app, &text, &raw_text);
             let _ = app.emit_to(
                 "main",
                 "localflow://final",
-                TranscriptPayload { text: text.clone() },
+                FinalTranscriptPayload {
+                    text: text.clone(),
+                    raw_text,
+                },
             );
 
             emit_status(app, "inserting", Some("Pasting transcript..."), Some(&text));
@@ -1533,6 +1564,18 @@ fn set_transcript_logging(app: tauri::AppHandle, enabled: bool) -> Result<AppSna
 }
 
 #[tauri::command]
+fn set_live_preview(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot, String> {
+    let mut settings = load_settings(&app);
+    settings.live_preview_enabled = enabled;
+    save_settings(&app, &settings)?;
+    let _ = app.emit("localflow://settings", settings.clone());
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
 fn set_log_retention_days(app: tauri::AppHandle, days: u32) -> Result<AppSnapshot, String> {
     let mut settings = load_settings(&app);
     settings.log_retention_days = days.clamp(1, 3650);
@@ -1902,19 +1945,31 @@ fn transcript_history(limit: usize) -> Vec<TranscriptHistoryEntry> {
 fn parse_transcript_history(raw: &str, limit: usize) -> Vec<TranscriptHistoryEntry> {
     raw.lines()
         .rev()
-        .filter_map(|line| {
-            let (timestamp, text) = line.split_once('\t')?;
-            Some(TranscriptHistoryEntry {
-                timestamp: timestamp.parse().ok()?,
-                text: text.trim().to_string(),
-            })
-        })
+        .filter_map(parse_transcript_history_line)
         .filter(|entry| !entry.text.is_empty())
         .take(limit)
         .collect()
 }
 
-fn maybe_log_transcript(app: &tauri::AppHandle, text: &str) {
+fn parse_transcript_history_line(line: &str) -> Option<TranscriptHistoryEntry> {
+    if let Ok(mut entry) = serde_json::from_str::<TranscriptHistoryEntry>(line) {
+        entry.text = entry.text.trim().to_string();
+        entry.raw_text = entry
+            .raw_text
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty() && raw != &entry.text);
+        return Some(entry);
+    }
+
+    let (timestamp, text) = line.split_once('\t')?;
+    Some(TranscriptHistoryEntry {
+        timestamp: timestamp.parse().ok()?,
+        text: text.trim().to_string(),
+        raw_text: None,
+    })
+}
+
+fn maybe_log_transcript(app: &tauri::AppHandle, text: &str, raw_text: &str) {
     let settings = load_settings(app);
     if !settings.transcript_logging {
         return;
@@ -1940,8 +1995,12 @@ fn maybe_log_transcript(app: &tauri::AppHandle, text: &str) {
         let entry = TranscriptHistoryEntry {
             timestamp,
             text: text.trim().replace('\n', " "),
+            raw_text: {
+                let raw = raw_text.trim().replace('\n', " ");
+                (raw != text.trim()).then_some(raw)
+            },
         };
-        if writeln!(file, "{}\t{}", entry.timestamp, entry.text).is_ok() {
+        if serde_json::to_writer(&mut file, &entry).is_ok() && writeln!(file).is_ok() {
             let _ = app.emit_to("settings", "localflow://history-appended", entry);
         }
     }
@@ -1955,9 +2014,8 @@ fn prune_transcript_log(path: &Path, now: u64, retention_days: u32) {
     let kept = raw
         .lines()
         .filter(|line| {
-            line.split_once('\t')
-                .and_then(|(stamp, _)| stamp.parse::<u64>().ok())
-                .map(|stamp| stamp >= cutoff)
+            parse_transcript_history_line(line)
+                .map(|entry| entry.timestamp >= cutoff)
                 .unwrap_or(true)
         })
         .collect::<Vec<_>>()
@@ -2237,6 +2295,7 @@ pub fn run() {
             set_adaptive_learning,
             set_dictation_hotwords,
             set_launch_at_login,
+            set_live_preview,
             set_log_retention_days,
             set_note_field_active,
             save_note,
@@ -2383,6 +2442,7 @@ mod tests {
         assert_eq!(settings.log_retention_days, 14);
         assert!(settings.dictation_hotwords.is_empty());
         assert!(settings.adaptive_learning_enabled);
+        assert!(!settings.live_preview_enabled);
     }
 
     #[test]
@@ -2394,6 +2454,24 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].timestamp, 200);
         assert_eq!(entries[0].text, "Second dictation");
+        assert_eq!(entries[0].raw_text, None);
         assert_eq!(entries[1].timestamp, 100);
+    }
+
+    #[test]
+    fn transcript_history_reads_structured_raw_text_and_legacy_rows() {
+        let entries = parse_transcript_history(
+            concat!(
+                "100\tLegacy dictation\n",
+                "{\"timestamp\":200,\"text\":\"I am ready.\",\"raw_text\":\"i am ready.\"}\n"
+            ),
+            10,
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].timestamp, 200);
+        assert_eq!(entries[0].raw_text.as_deref(), Some("i am ready."));
+        assert_eq!(entries[1].text, "Legacy dictation");
+        assert_eq!(entries[1].raw_text, None);
     }
 }

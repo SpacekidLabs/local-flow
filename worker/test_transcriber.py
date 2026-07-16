@@ -76,6 +76,16 @@ class TranscriberTests(unittest.TestCase):
         )
         self.assertEqual(transcriber.cleanup("three word fragment"), "three word fragment")
 
+    def test_final_polish_is_conservative_and_preserves_word_choice(self) -> None:
+        self.assertEqual(
+            transcriber.polish_final("i think we ' re ready. this works"),
+            "I think we're ready. This works",
+        )
+        self.assertEqual(
+            transcriber.polish_final("eBay stays as written. the war ended."),
+            "eBay stays as written. The war ended.",
+        )
+
     def test_hotwords_are_sanitized_combined_and_bounded(self) -> None:
         combined = transcriber.combine_hotwords(
             " LocalFlow\nCTranslate2\x00 ", " OpenAI\tGitHub "
@@ -130,13 +140,14 @@ class TranscriberTests(unittest.TestCase):
             "A completely unrelated sentence.",
         )
 
-    def test_transcribe_uses_consistent_fast_vad_configuration(self) -> None:
+    def test_partial_transcribe_uses_fast_consistent_vad_configuration(self) -> None:
         model = FakeModel()
         result = transcriber.transcribe(
             model, Path("sample.wav"), "LocalFlow", "Previous sentence."
         )
 
         self.assertEqual(result.text, "iPhone ships? eBay stays.")
+        self.assertEqual(result.raw_text, "iPhone ships? eBay stays.")
         self.assertEqual(result.speech_seconds, 2.25)
         self.assertEqual(result.segment_count, 1)
         kwargs = model.calls[0][1]
@@ -148,6 +159,20 @@ class TranscriberTests(unittest.TestCase):
         self.assertEqual(kwargs["vad_parameters"], transcriber.VAD_PARAMETERS)
         self.assertEqual(kwargs["hotwords"], "LocalFlow")
         self.assertEqual(kwargs["initial_prompt"], "Previous sentence.")
+
+    def test_final_transcribe_uses_quality_beam_and_polishing(self) -> None:
+        model = FakeModel()
+        result = transcriber.transcribe(
+            model,
+            Path("sample.wav"),
+            "LocalFlow",
+            "Previous sentence.",
+            final=True,
+        )
+
+        self.assertEqual(result.text, "iPhone ships? eBay stays.")
+        self.assertEqual(result.raw_text, "iPhone ships? eBay stays.")
+        self.assertEqual(model.calls[0][1]["beam_size"], transcriber.FINAL_BEAM_SIZE)
 
     def test_model_warmup_forces_a_short_decoder_pass(self) -> None:
         model = FakeModel()
@@ -287,6 +312,23 @@ class TranscriberTests(unittest.TestCase):
             self.assertEqual(
                 model.calls[0][1]["initial_prompt"], "Previous sentence."
             )
+
+    def test_final_reply_keeps_raw_text_for_local_review(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scheduler = transcriber.CommandScheduler()
+            command = self.command(
+                root / "final.wav", kind="final", recording_id=8, sequence=13
+            )
+            scheduler.submit(command)
+            replies: list[dict[str, object]] = []
+
+            transcriber.process_command(
+                FakeModel(), scheduler.next(), scheduler, replies.append
+            )
+
+            self.assertEqual(replies[0]["raw_text"], "iPhone ships? eBay stays.")
+            self.assertEqual(replies[0]["text"], "iPhone ships? eBay stays.")
 
     def test_audio_is_deleted_in_finally_after_decoder_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
