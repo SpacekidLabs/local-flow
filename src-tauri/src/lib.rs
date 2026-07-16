@@ -1,5 +1,6 @@
 mod adaptive;
 mod notes;
+mod shortcuts;
 
 use std::{
     collections::HashMap,
@@ -17,10 +18,6 @@ use std::{
 };
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use global_hotkey::{
-    hotkey::{Code, HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -114,6 +111,8 @@ struct AppSettings {
     dictation_hotwords: String,
     adaptive_learning_enabled: bool,
     live_preview_enabled: bool,
+    dictation_hotkey: String,
+    fn_hold_to_talk: bool,
 }
 
 impl Default for AppSettings {
@@ -126,6 +125,8 @@ impl Default for AppSettings {
             dictation_hotwords: String::new(),
             adaptive_learning_enabled: true,
             live_preview_enabled: false,
+            dictation_hotkey: shortcuts::DEFAULT_FALLBACK.to_string(),
+            fn_hold_to_talk: false,
         }
     }
 }
@@ -149,6 +150,7 @@ struct DiagnosticsPayload {
     transcript_log_path: String,
     logs: String,
     transcript_logs: String,
+    fn_listener_available: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,6 +318,9 @@ enum AudioCommand {
     Stop {
         app: tauri::AppHandle,
     },
+    Cancel {
+        app: tauri::AppHandle,
+    },
 }
 
 impl LocalFlow {
@@ -392,6 +397,13 @@ impl LocalFlow {
         debug_log("stop_recording requested");
         self.audio_tx
             .send(AudioCommand::Stop { app })
+            .map_err(|_| "Audio recorder thread is unavailable.".to_string())
+    }
+
+    fn cancel_recording(self: &Arc<Self>, app: tauri::AppHandle) -> Result<(), String> {
+        debug_log("cancel_recording requested");
+        self.audio_tx
+            .send(AudioCommand::Cancel { app })
             .map_err(|_| "Audio recorder thread is unavailable.".to_string())
     }
 }
@@ -615,6 +627,30 @@ fn spawn_audio_thread(
                         finalize_recording(done, &worker, &app, &response_state);
                     } else {
                         debug_log("audio thread stop ignored because no session is active");
+                    }
+                }
+                Ok(AudioCommand::Cancel { app }) => {
+                    debug_log("audio thread cancel");
+                    if let Some(cancelled) = session.take() {
+                        response_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .discard(cancelled.id);
+                        let _ = app.emit_to(
+                            "main",
+                            "localflow://audio-level",
+                            AudioLevelPayload { level: 0.0 },
+                        );
+                        match cancelled.target {
+                            DictationTarget::NoteEditor(note_id) => {
+                                emit_note_dictation_state(&app, &note_id, "idle");
+                            }
+                            DictationTarget::External => {
+                                emit_idle_status(&app);
+                                show_bubble(&app);
+                            }
+                            DictationTarget::TestField => {}
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -937,7 +973,7 @@ fn handle_worker_message(
         message.message_type, message.recording_id, message.sequence
     ));
     match message.message_type.as_str() {
-        "ready" => emit_status(app, "idle", Some("Hold Option + Space"), None),
+        "ready" => emit_idle_status(app),
         "partial" => {
             let (fresh, target) = {
                 let state = response_state
@@ -1266,26 +1302,29 @@ fn resolve_python_path() -> PathBuf {
     PathBuf::from("python3")
 }
 
-fn hotkey_label(hotkey: HotKey) -> String {
-    let mut parts = Vec::new();
-    if hotkey.mods.contains(Modifiers::CONTROL) {
-        parts.push("Control".to_string());
+fn fallback_hotkey(settings: &AppSettings) -> global_hotkey::hotkey::HotKey {
+    shortcuts::parse_fallback(&settings.dictation_hotkey).unwrap_or_else(|_| {
+        shortcuts::parse_fallback(shortcuts::DEFAULT_FALLBACK)
+            .expect("the built-in fallback shortcut must be valid")
+    })
+}
+
+fn shortcut_label(settings: &AppSettings) -> String {
+    let fallback = shortcuts::label(fallback_hotkey(settings));
+    if settings.fn_hold_to_talk {
+        format!("Fn or {fallback}")
+    } else {
+        fallback
     }
-    if hotkey.mods.contains(Modifiers::ALT) {
-        parts.push("Option".to_string());
-    }
-    if hotkey.mods.contains(Modifiers::SHIFT) {
-        parts.push("Shift".to_string());
-    }
-    if hotkey.mods.contains(Modifiers::SUPER) {
-        parts.push("Command".to_string());
-    }
-    parts.push(
-        format!("{:?}", hotkey.key)
-            .trim_start_matches("Key")
-            .to_string(),
-    );
-    parts.join(" + ")
+}
+
+fn shortcut_hint(app: &tauri::AppHandle) -> String {
+    format!("Hold {}", shortcut_label(&load_settings(app)))
+}
+
+fn emit_idle_status(app: &tauri::AppHandle) {
+    let message = shortcut_hint(app);
+    emit_status(app, "idle", Some(&message), None);
 }
 
 fn emit_status(
@@ -1309,7 +1348,7 @@ fn schedule_bubble_collapse(app: &tauri::AppHandle, delay: Duration) {
     let app = app.clone();
     thread::spawn(move || {
         thread::sleep(delay);
-        emit_status(&app, "idle", Some("Hold Option + Space"), None);
+        emit_idle_status(&app);
         show_bubble(&app);
     });
 }
@@ -1446,7 +1485,7 @@ fn show_activity_window(app: &tauri::AppHandle) {
 }
 
 fn show_panel(app: &tauri::AppHandle, view: &str) {
-    emit_status(app, "idle", Some("Hold Option + Space"), None);
+    emit_idle_status(app);
     show_bubble(app);
     if let Some(window) = app.get_webview_window("settings") {
         let _ = app.emit_to("settings", "localflow://view", view);
@@ -1569,6 +1608,35 @@ fn set_live_preview(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot,
     settings.live_preview_enabled = enabled;
     save_settings(&app, &settings)?;
     let _ = app.emit("localflow://settings", settings.clone());
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn set_dictation_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<AppSnapshot, String> {
+    let hotkey = shortcuts::parse_fallback(&hotkey)?;
+    shortcuts::update_fallback(&app, hotkey)?;
+    let mut settings = load_settings(&app);
+    settings.dictation_hotkey = shortcuts::fallback_value(hotkey);
+    save_settings(&app, &settings)?;
+    let _ = app.emit("localflow://settings", settings.clone());
+    emit_idle_status(&app);
+    Ok(AppSnapshot {
+        settings,
+        permissions: permission_status(),
+    })
+}
+
+#[tauri::command]
+fn set_fn_hold_to_talk(app: tauri::AppHandle, enabled: bool) -> Result<AppSnapshot, String> {
+    shortcuts::set_fn_enabled(&app, enabled)?;
+    let mut settings = load_settings(&app);
+    settings.fn_hold_to_talk = enabled;
+    save_settings(&app, &settings)?;
+    let _ = app.emit("localflow://settings", settings.clone());
+    emit_idle_status(&app);
     Ok(AppSnapshot {
         settings,
         permissions: permission_status(),
@@ -1756,6 +1824,7 @@ fn read_diagnostics(app: tauri::AppHandle) -> DiagnosticsPayload {
         transcript_log_path: transcript_log_path.display().to_string(),
         logs: tail_file(&log_path, 180),
         transcript_logs: tail_file(&transcript_log_path, 120),
+        fn_listener_available: shortcuts::fn_listener_available(&app),
     }
 }
 
@@ -1770,6 +1839,18 @@ fn permission_status() -> PermissionStatus {
 #[tauri::command]
 fn open_permission_settings() -> Result<(), String> {
     open_accessibility_settings()
+}
+
+#[tauri::command]
+fn open_keyboard_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.Keyboard-Settings.extension")
+            .spawn()
+            .map_err(|err| format!("Could not open Keyboard Settings: {err}"))?;
+    }
+    Ok(())
 }
 
 fn open_accessibility_settings() -> Result<(), String> {
@@ -2106,14 +2187,8 @@ fn insert_text(text: &str) -> Result<(), String> {
 }
 
 fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
-    let status = MenuItem::with_id(
-        app,
-        "status",
-        "LocalFlow ready - Option + Space",
-        false,
-        None::<&str>,
-    )
-    .map_err(|err| format!("Could not create tray status item: {err}"))?;
+    let status = MenuItem::with_id(app, "status", "LocalFlow ready", false, None::<&str>)
+        .map_err(|err| format!("Could not create tray status item: {err}"))?;
     let onboarding = MenuItem::with_id(app, "onboarding", "Open Onboarding", true, None::<&str>)
         .map_err(|err| format!("Could not create onboarding menu item: {err}"))?;
     let show_bubble_item =
@@ -2203,42 +2278,6 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), String> {
     Ok(())
 }
 
-fn register_hotkey(app: &mut tauri::App, flow: Arc<LocalFlow>) -> Result<(), String> {
-    let manager = GlobalHotKeyManager::new()
-        .map_err(|err| format!("Could not initialize global hotkey manager: {err}"))?;
-    let hotkey = HotKey::new(Some(Modifiers::ALT), Code::Space);
-    manager
-        .register(hotkey)
-        .map_err(|err| format!("Could not register {}: {err}", hotkey_label(hotkey)))?;
-    debug_log(&format!("registered hotkey {}", hotkey_label(hotkey)));
-
-    let app_handle = app.handle().clone();
-    thread::spawn(move || {
-        let receiver = GlobalHotKeyEvent::receiver();
-        while let Ok(event) = receiver.recv() {
-            match event.state {
-                HotKeyState::Pressed => {
-                    debug_log("hotkey pressed");
-                    if let Err(err) = flow.start_recording(app_handle.clone()) {
-                        show_activity_window(&app_handle);
-                        emit_status(&app_handle, "error", Some(&err), None);
-                    }
-                }
-                HotKeyState::Released => {
-                    debug_log("hotkey released");
-                    if let Err(err) = flow.stop_recording(app_handle.clone()) {
-                        show_activity_window(&app_handle);
-                        emit_status(&app_handle, "error", Some(&err), None);
-                    }
-                }
-            }
-        }
-    });
-
-    app.manage(Mutex::new(manager));
-    Ok(())
-}
-
 pub fn run() {
     debug_log("app run");
     tauri::Builder::default()
@@ -2266,7 +2305,20 @@ pub fn run() {
             app.manage(notes_store);
             let flow = Arc::new(LocalFlow::new(&app_handle).map_err(setup_error)?);
             setup_tray(app).map_err(setup_error)?;
-            register_hotkey(app, flow.clone()).map_err(setup_error)?;
+            let mut settings = load_settings(&app_handle);
+            let requested_hotkey = fallback_hotkey(&settings);
+            let registered_hotkey = shortcuts::setup(
+                app,
+                flow.clone(),
+                requested_hotkey,
+                settings.fn_hold_to_talk,
+            )
+            .map_err(setup_error)?;
+            let registered_value = shortcuts::fallback_value(registered_hotkey);
+            if settings.dictation_hotkey != registered_value {
+                settings.dictation_hotkey = registered_value;
+                save_settings(&app_handle, &settings).map_err(setup_error)?;
+            }
             app.manage(flow);
             show_bubble(&app_handle);
             if !load_settings(&app_handle).onboarding_completed {
@@ -2285,6 +2337,7 @@ pub fn run() {
             get_app_snapshot,
             list_notes,
             open_diagnostics,
+            open_keyboard_settings,
             open_onboarding,
             open_permission_settings,
             read_adaptive_vocabulary,
@@ -2293,7 +2346,9 @@ pub fn run() {
             read_transcript_history,
             remove_learned_term,
             set_adaptive_learning,
+            set_dictation_hotkey,
             set_dictation_hotwords,
+            set_fn_hold_to_talk,
             set_launch_at_login,
             set_live_preview,
             set_log_retention_days,
@@ -2333,8 +2388,8 @@ fn debug_log(message: &str) {
 mod tests {
     use super::{
         merge_hotword_sources, normalize_hotwords, note_context_prompt, parse_transcript_history,
-        recent_sample_window, AppSettings, DictationTarget, WorkerResponseState, MAX_CONTEXT_CHARS,
-        MAX_HOTWORDS_CHARS,
+        recent_sample_window, shortcuts, AppSettings, DictationTarget, WorkerResponseState,
+        MAX_CONTEXT_CHARS, MAX_HOTWORDS_CHARS,
     };
 
     #[test]
@@ -2443,6 +2498,8 @@ mod tests {
         assert!(settings.dictation_hotwords.is_empty());
         assert!(settings.adaptive_learning_enabled);
         assert!(!settings.live_preview_enabled);
+        assert_eq!(settings.dictation_hotkey, shortcuts::DEFAULT_FALLBACK);
+        assert!(!settings.fn_hold_to_talk);
     }
 
     #[test]

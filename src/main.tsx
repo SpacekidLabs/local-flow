@@ -59,6 +59,8 @@ type AppSettings = {
   dictation_hotwords: string;
   adaptive_learning_enabled: boolean;
   live_preview_enabled: boolean;
+  dictation_hotkey: string;
+  fn_hold_to_talk: boolean;
 };
 
 type AppSnapshot = {
@@ -76,6 +78,7 @@ type DiagnosticsPayload = AppSnapshot & {
   transcript_log_path: string;
   logs: string;
   transcript_logs: string;
+  fn_listener_available: boolean;
 };
 
 type TranscriptHistoryEntry = {
@@ -126,7 +129,7 @@ type NoteDictationStatePayload = {
 
 const idlePayload: StatusPayload = {
   state: "idle",
-  message: "Hold Option + Space",
+  message: "Hold your shortcut",
 };
 
 const defaultSettings: AppSettings = {
@@ -137,6 +140,8 @@ const defaultSettings: AppSettings = {
   dictation_hotwords: "",
   adaptive_learning_enabled: true,
   live_preview_enabled: false,
+  dictation_hotkey: "alt+Space",
+  fn_hold_to_talk: false,
 };
 
 const defaultPermissions: PermissionStatus = {
@@ -146,6 +151,51 @@ const defaultPermissions: PermissionStatus = {
 };
 
 const analyzerShape = [0.34, 0.54, 0.78, 0.96, 0.62, 1, 0.74, 0.9, 0.58, 0.82, 0.68, 0.46, 0.76];
+
+const fallbackShortcuts = [
+  { value: "alt+Space", label: "Option + Space", keys: ["⌥", "Space"] },
+  { value: "control+Space", label: "Control + Space", keys: ["⌃", "Space"] },
+  { value: "shift+super+Space", label: "Command + Shift + Space", keys: ["⌘", "⇧", "Space"] },
+  { value: "alt+KeyD", label: "Option + D", keys: ["⌥", "D"] },
+  { value: "control+KeyD", label: "Control + D", keys: ["⌃", "D"] },
+] as const;
+
+function fallbackShortcut(value: string) {
+  return fallbackShortcuts.find((shortcut) => shortcut.value === value) ?? fallbackShortcuts[0];
+}
+
+function dictationShortcutLabel(settings: AppSettings) {
+  const fallback = fallbackShortcut(settings.dictation_hotkey).label;
+  return settings.fn_hold_to_talk ? `Fn or ${fallback}` : fallback;
+}
+
+function ShortcutKeys({ settings }: { settings: AppSettings }) {
+  const fallback = fallbackShortcut(settings.dictation_hotkey);
+  return (
+    <div className="shortcutKeys" aria-label={dictationShortcutLabel(settings)}>
+      {settings.fn_hold_to_talk && <><kbd>fn</kbd><span>or</span></>}
+      {fallback.keys.map((key, index) => (
+        <React.Fragment key={key}>
+          {index > 0 && <span>+</span>}
+          <kbd>{key}</kbd>
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
+
+function matchesFallbackShortcut(
+  event: Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "code">,
+  shortcut: string,
+) {
+  const parts = shortcut.split("+");
+  const code = parts[parts.length - 1];
+  return event.code === code
+    && event.altKey === parts.includes("alt")
+    && event.ctrlKey === parts.includes("control")
+    && event.metaKey === parts.includes("super")
+    && event.shiftKey === parts.includes("shift");
+}
 
 function labelForState(state: FlowState) {
   switch (state) {
@@ -251,10 +301,12 @@ function NotesPage({
   active,
   createRequested,
   onCreateHandled,
+  settings,
 }: {
   active: boolean;
   createRequested: boolean;
   onCreateHandled: () => void;
+  settings: AppSettings;
 }) {
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [activeNote, setActiveNoteState] = useState<Note | null>(null);
@@ -753,12 +805,12 @@ function NotesPage({
                   void persistRef.current();
                 }}
                 onKeyDown={(event) => {
-                  if (event.altKey && event.code === "Space") {
+                  if (matchesFallbackShortcut(event, settings.dictation_hotkey)) {
                     event.preventDefault();
                     void persistRef.current();
                   }
                 }}
-                placeholder="Start writing, or hold Option + Space to dictate…"
+                placeholder={`Start writing, or hold ${dictationShortcutLabel(settings)} to dictate…`}
                 spellCheck
               />
               <footer className="noteEditorFooter">
@@ -806,6 +858,7 @@ function App() {
   const [testError, setTestError] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
   const [panelClosing, setPanelClosing] = useState(false);
+  const [shortcutError, setShortcutError] = useState("");
   const [noteCreateRequested, setNoteCreateRequested] = useState(false);
   const [notesVisited, setNotesVisited] = useState(false);
   const audioTarget = useRef(0);
@@ -878,7 +931,7 @@ function App() {
   };
 
   const handleTestFieldKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.altKey && event.code === "Space") {
+    if (matchesFallbackShortcut(event, settings.dictation_hotkey)) {
       event.preventDefault();
     }
   };
@@ -1131,9 +1184,9 @@ function App() {
               <span className="stepLabel">Setup · about one minute</span>
               <h1>Dictate anywhere on your Mac.</h1>
               <p>Hold the shortcut in any text field. Release when you finish and LocalFlow inserts the text.</p>
-              <div className="shortcutStrip" aria-label="Hold Option and Space to dictate">
+              <div className="shortcutStrip" aria-label={`Hold ${dictationShortcutLabel(settings)} to dictate`}>
                 <Keyboard size={18} />
-                <div className="shortcutKeys"><kbd>⌥</kbd><span>+</span><kbd>Space</kbd></div>
+                <ShortcutKeys settings={settings} />
                 <span>Hold to dictate</span>
               </div>
             </section>
@@ -1172,7 +1225,7 @@ function App() {
 
             <section className="onboardingSection testSection" aria-labelledby="test-heading">
               <div className="sectionHeader">
-                <div><h2 id="test-heading">Test dictation</h2><p>Focus the field, hold Option + Space, then speak.</p></div>
+                <div><h2 id="test-heading">Test dictation</h2><p>Focus the field, hold {dictationShortcutLabel(settings)}, then speak.</p></div>
               </div>
               <textarea
                 value={testText}
@@ -1241,7 +1294,7 @@ function App() {
               </nav>
               <div className="sidebarStatus">
                 <i className={permissions.accessibility ? "" : "attention"} />
-                <span><strong>{permissions.accessibility ? "Ready" : "Setup required"}</strong><small>Option + Space</small></span>
+                <span><strong>{permissions.accessibility ? "Ready" : "Setup required"}</strong><small>{dictationShortcutLabel(settings)}</small></span>
               </div>
             </aside>
 
@@ -1257,12 +1310,53 @@ function App() {
                       <small>{permissions.accessibility ? "Hold the shortcut in any text field and release to insert." : "Transcription works, but direct insertion is unavailable."}</small>
                     </span>
                     {!permissions.accessibility && <button className="secondaryButton" onClick={() => invoke("open_permission_settings")}>Open Settings</button>}
-                    <div className="shortcutKeys"><kbd>⌥</kbd><span>+</span><kbd>Space</kbd></div>
+                    <ShortcutKeys settings={settings} />
                   </div>
 
                   <section className="contentSection">
                     <div className="sectionHeader"><div><h2>Preferences</h2></div></div>
                     <div className="groupedList">
+                      <label className="settingRow">
+                        <Keyboard size={17} />
+                        <span><strong>Fallback shortcut</strong><small>Always available, including when Fn is unsupported.</small></span>
+                        <select
+                          className="shortcutSelect"
+                          aria-label="Fallback dictation shortcut"
+                          value={settings.dictation_hotkey}
+                          onChange={(event) => {
+                            setShortcutError("");
+                            invoke<AppSnapshot>("set_dictation_hotkey", { hotkey: event.target.value })
+                              .then((snapshot) => { setSettings(snapshot.settings); setPermissions(snapshot.permissions); })
+                              .catch((error) => setShortcutError(String(error)));
+                          }}
+                        >
+                          {fallbackShortcuts.map((shortcut) => (
+                            <option value={shortcut.value} key={shortcut.value}>{shortcut.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="settingRow">
+                        <Keyboard size={17} />
+                        <span><strong>Hold Fn to dictate</strong><small>Fn combinations keep their normal macOS behavior.</small></span>
+                        <input
+                          className="switch"
+                          type="checkbox"
+                          checked={settings.fn_hold_to_talk}
+                          onChange={(event) => {
+                            setShortcutError("");
+                            invoke<AppSnapshot>("set_fn_hold_to_talk", { enabled: event.target.checked })
+                              .then((snapshot) => { setSettings(snapshot.settings); setPermissions(snapshot.permissions); })
+                              .catch((error) => setShortcutError(String(error)));
+                          }}
+                        />
+                      </label>
+                      {settings.fn_hold_to_talk && (
+                        <div className="shortcutHelp">
+                          <span>For a clean Fn-only hold, set “Press fn key to” to “Do Nothing” in macOS Keyboard Settings.</span>
+                          <button className="textButton" type="button" onClick={() => invoke("open_keyboard_settings")}>Open Keyboard Settings</button>
+                        </div>
+                      )}
+                      {shortcutError && <div className="settingError" role="alert">{shortcutError}</div>}
                       <label className="settingRow">
                         <Power size={17} />
                         <span><strong>Launch at login</strong><small>Keep LocalFlow available after sign-in.</small></span>
@@ -1307,7 +1401,7 @@ function App() {
                   </section>
 
                   <section className="contentSection testSection">
-                    <div className="sectionHeader"><div><h2>Test dictation</h2><p>Focus the field and hold Option + Space.</p></div></div>
+                    <div className="sectionHeader"><div><h2>Test dictation</h2><p>Focus the field and hold {dictationShortcutLabel(settings)}.</p></div></div>
                     <textarea
                       value={testText}
                       onChange={(event) => { setTestText(event.target.value); setTestError(""); }}
@@ -1349,6 +1443,7 @@ function App() {
                   active={settingsPage === "notes"}
                   createRequested={noteCreateRequested}
                   onCreateHandled={() => setNoteCreateRequested(false)}
+                  settings={settings}
                 />
               )}
 
@@ -1471,6 +1566,7 @@ function App() {
                     <div className="sectionHeader"><div><h2>System status</h2></div></div>
                     <div className="statusTable">
                       <div><span>Accessibility</span><Pill ok={permissions.accessibility}>{permissions.accessibility ? "Available" : "Required"}</Pill></div>
+                      <div><span>Fn key listener</span><Pill ok={Boolean(data?.fn_listener_available)}>{data?.fn_listener_available ? "Available" : "Waiting for permission"}</Pill></div>
                       <div><span>Transcription worker</span><Pill ok={Boolean(data?.worker_exists)}>{data?.worker_exists ? "Available" : "Missing"}</Pill></div>
                       <div><span>Language model</span><Pill ok={Boolean(data?.model_exists)}>{data?.model_exists ? "Available" : "Missing"}</Pill></div>
                     </div>

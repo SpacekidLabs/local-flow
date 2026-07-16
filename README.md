@@ -2,9 +2,10 @@
 
 LocalFlow is a fully local macOS dictation app for Apple Silicon.
 
-It is intentionally small: hold `Option + Space`, speak, release, and the final
-transcript is pasted into the active text field. Audio, transcription, temporary
-files, and logs stay on the machine.
+It is intentionally small: hold the configured shortcut, speak, release, and the
+final transcript is pasted into the active text field. `Option + Space` is the
+default dependable shortcut, and standalone `Fn` can be enabled alongside it.
+Audio, transcription, temporary files, and logs stay on the machine.
 
 ## Privacy
 
@@ -128,9 +129,15 @@ copy to grant Accessibility permission to.
 1. Launch LocalFlow.
 2. Grant microphone permission when macOS asks.
 3. Add LocalFlow to System Settings -> Privacy & Security -> Accessibility.
-4. Hold `Option + Space`.
+4. Hold `Option + Space`, or enable standalone `Fn` under General.
 5. Speak.
 6. Release the hotkey.
+
+The fallback shortcut is configurable under **General**. When standalone `Fn`
+is enabled, LocalFlow waits briefly to distinguish a clean hold from a normal
+`Fn` combination; combinations continue to reach macOS and cancel dictation.
+For an `Fn`-only hold without the system emoji/input-source action, set **Press
+fn key to** to **Do Nothing** in macOS Keyboard Settings.
 
 While idle, LocalFlow is only a subtle dot-sized pill near the bottom of the
 screen. It expands while recording, transcribing, or showing a result. Click the
@@ -211,8 +218,9 @@ and run `pip install -r worker/requirements.txt`.
 If text is copied but not inserted, enable Accessibility permission for the
 built LocalFlow app or for the development Tauri binary.
 
-If the hotkey is already taken, change the hardcoded hotkey in
-`src-tauri/src/lib.rs` near `HotKey::new(Some(Modifiers::ALT), Code::Space)`.
+If the fallback shortcut is already taken, choose another one under **General**.
+LocalFlow keeps the existing shortcut active when a replacement cannot be
+registered.
 
 If microphone recording fails, confirm that LocalFlow is listed under System
 Settings -> Privacy & Security -> Microphone, then relaunch the app.
