@@ -140,8 +140,10 @@ For an `Fn`-only hold without the system emoji/input-source action, set **Press
 fn key to** to **Do Nothing** in macOS Keyboard Settings.
 
 While idle, LocalFlow is only a subtle dot-sized pill near the bottom of the
-screen. It expands while recording, transcribing, or showing a result. Click the
-small idle pill to open Settings.
+screen. Hover it to reveal press-and-hold Dictate, New Note, and Settings
+controls; the panel waits briefly before collapsing if the pointer slips away.
+It also expands while recording, transcribing, or showing a result. Clicking the
+center idle pill still opens Settings.
 
 The final cleaned transcript is copied to the clipboard and pasted into the
 currently focused app. If Accessibility permission is missing or paste fails,

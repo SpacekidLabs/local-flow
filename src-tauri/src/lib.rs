@@ -1534,6 +1534,23 @@ fn collapse_bubble(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn expand_bubble(app: tauri::AppHandle) {
+    show_activity_window(&app);
+}
+
+#[tauri::command]
+fn begin_overlay_dictation(app: tauri::AppHandle) -> Result<(), String> {
+    shortcuts::dispatch(&app)?.press(shortcuts::ShortcutSource::Overlay);
+    Ok(())
+}
+
+#[tauri::command]
+fn end_overlay_dictation(app: tauri::AppHandle) -> Result<(), String> {
+    shortcuts::dispatch(&app)?.release(shortcuts::ShortcutSource::Overlay);
+    Ok(())
+}
+
+#[tauri::command]
 fn close_panel(app: tauri::AppHandle) {
     clear_dictation_target(&app);
     if let Some(window) = app.get_webview_window("settings") {
@@ -1802,6 +1819,17 @@ fn open_onboarding(app: tauri::AppHandle) {
 #[tauri::command]
 fn open_diagnostics(app: tauri::AppHandle) {
     show_panel(&app, "diagnostics");
+}
+
+#[tauri::command]
+fn open_general_settings(app: tauri::AppHandle) {
+    show_panel(&app, "diagnostics");
+    let _ = app.emit_to("settings", "localflow://open-settings-page", "dictation");
+}
+
+#[tauri::command]
+fn open_new_note(app: tauri::AppHandle) {
+    show_new_note(&app);
 }
 
 #[tauri::command]
@@ -2328,16 +2356,21 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             check_permissions,
+            begin_overlay_dictation,
             close_panel,
             collapse_bubble,
             complete_onboarding,
             copy_text,
             create_note,
             delete_note,
+            end_overlay_dictation,
+            expand_bubble,
             get_app_snapshot,
             list_notes,
             open_diagnostics,
+            open_general_settings,
             open_keyboard_settings,
+            open_new_note,
             open_onboarding,
             open_permission_settings,
             read_adaptive_vocabulary,

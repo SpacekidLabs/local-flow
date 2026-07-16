@@ -90,6 +90,7 @@ button:disabled {
 .shell {
   width: 100%;
   height: 100%;
+  position: relative;
   display: grid;
   place-items: center;
   padding: 6px;
@@ -99,51 +100,169 @@ button:disabled {
   padding: 0;
 }
 
-.idlePill {
+.idleQuickActions {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.idleQuickActions.isIdle {
+  pointer-events: auto;
+}
+
+.idleActionPanel {
+  position: absolute;
+  inset: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 80px;
+  padding: 7px 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px;
+  color: rgba(255, 255, 255, 0.96);
+  background: rgba(22, 22, 21, 0.97);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+  opacity: 0;
+  transform: translateY(2px) scale(0.96);
+  transform-origin: center;
+  transition: opacity 130ms ease-out, transform 150ms ease-out;
+  pointer-events: none;
+}
+
+.idleQuickActions.isExpanded .idleActionPanel {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.quickActionButton,
+.quickIconButton {
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  flex: none;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 10px;
+  color: rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.055);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: color 120ms ease-out, border-color 120ms ease-out, background 120ms ease-out;
+}
+
+.quickActionButton:hover,
+.quickActionButton[aria-pressed="true"],
+.quickIconButton:hover {
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.quickActionButton:focus-visible,
+.quickIconButton:focus-visible,
+.idleActionAnchor:focus-visible {
+  outline-color: rgba(255, 255, 255, 0.72);
+}
+
+.dictateAction {
+  width: 122px;
+}
+
+.quickActionRight {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.quickActionRight .quickActionButton {
+  width: 103px;
+}
+
+.quickIconButton {
+  width: 40px;
+  padding: 0;
+}
+
+.idleActionAnchor {
   width: 36px;
   height: 20px;
   min-height: 0;
-  position: relative;
-  padding: 0;
-  border-radius: 999px;
-  background: transparent;
-  cursor: pointer;
-}
-
-.idlePill::before {
-  content: "";
-  width: 20px;
-  height: 5px;
   position: absolute;
   top: 50%;
   left: 50%;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.84);
+  background: transparent;
+  cursor: pointer;
+  transform: translate(-50%, -50%);
+  transition: width 140ms ease-out, height 140ms ease-out, background 140ms ease-out, opacity 100ms ease-out;
+}
+
+.idleAnchorBar {
+  width: 20px;
+  height: 5px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 999px;
   background: rgba(27, 27, 26, 0.9);
   box-shadow: 0 2px 7px rgba(0, 0, 0, 0.2);
   opacity: 0.42;
-  transform: translate(-50%, -50%);
   transition: width 130ms ease-out, opacity 130ms ease-out, background 130ms ease-out;
 }
 
-.idlePill:hover::before,
-.idlePill:focus-visible::before {
+.idleAnchorMark {
+  position: absolute;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity 120ms ease-out, transform 140ms ease-out;
+}
+
+.idleQuickActions.isIdle:not(.isExpanded) .idleActionAnchor:hover .idleAnchorBar,
+.idleQuickActions.isIdle:not(.isExpanded) .idleActionAnchor:focus-visible .idleAnchorBar {
   width: 28px;
   background: rgba(20, 20, 19, 0.96);
   opacity: 0.78;
 }
 
-.idlePill:active::before {
-  opacity: 1;
+.idleQuickActions.isExpanded .idleActionAnchor {
+  width: 34px;
+  height: 34px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.065);
 }
 
-.idlePill.needsPermission::after {
+.idleQuickActions.isExpanded .idleAnchorBar {
+  opacity: 0;
+}
+
+.idleQuickActions.isExpanded .idleAnchorMark {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.idleQuickActions.isBusy .idleActionAnchor {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.idleActionAnchor.needsPermission::after {
   content: "";
   width: 4px;
   height: 4px;
   position: absolute;
-  top: 5px;
-  right: 5px;
+  top: 2px;
+  right: 2px;
   border-radius: 50%;
   background: #a47a4b;
 }

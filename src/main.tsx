@@ -839,6 +839,175 @@ function NotesPage({
   );
 }
 
+function IdleQuickActions({
+  idle,
+  needsPermission,
+}: {
+  idle: boolean;
+  needsPermission: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [holding, setHolding] = useState(false);
+  const collapseTimer = useRef<number | null>(null);
+  const activePointer = useRef<number | null>(null);
+  const keyboardHolding = useRef(false);
+  const holdingRef = useRef(false);
+
+  const clearCollapseTimer = () => {
+    if (collapseTimer.current !== null) window.clearTimeout(collapseTimer.current);
+    collapseTimer.current = null;
+  };
+
+  const openActions = () => {
+    if (!idle) return;
+    clearCollapseTimer();
+    setExpanded(true);
+    invoke("expand_bubble").catch(() => undefined);
+  };
+
+  const collapseActions = (resize = true) => {
+    clearCollapseTimer();
+    setExpanded(false);
+    if (resize) invoke("collapse_bubble").catch(() => undefined);
+  };
+
+  const scheduleCollapse = () => {
+    clearCollapseTimer();
+    if (!idle || holdingRef.current) return;
+    collapseTimer.current = window.setTimeout(() => {
+      collapseTimer.current = null;
+      if (!holdingRef.current) collapseActions();
+    }, 700);
+  };
+
+  const beginHolding = () => {
+    if (holdingRef.current) return;
+    clearCollapseTimer();
+    holdingRef.current = true;
+    setHolding(true);
+    invoke("begin_overlay_dictation").catch(() => {
+      holdingRef.current = false;
+      setHolding(false);
+      scheduleCollapse();
+    });
+  };
+
+  const endHolding = () => {
+    if (!holdingRef.current) return;
+    holdingRef.current = false;
+    setHolding(false);
+    invoke("end_overlay_dictation").catch(() => undefined);
+  };
+
+  const finishPointerHold = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (activePointer.current !== event.pointerId) return;
+    activePointer.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    endHolding();
+  };
+
+  useEffect(() => {
+    if (idle) return;
+    clearCollapseTimer();
+    setExpanded(false);
+  }, [idle]);
+
+  useEffect(() => () => clearCollapseTimer(), []);
+
+  const openDestination = (command: "open_new_note" | "open_general_settings") => {
+    collapseActions(false);
+    invoke(command).catch(() => undefined);
+  };
+
+  return (
+    <div
+      className={`idleQuickActions ${idle ? "isIdle" : "isBusy"} ${expanded ? "isExpanded" : ""}`}
+      onPointerEnter={openActions}
+      onPointerLeave={scheduleCollapse}
+      onFocusCapture={openActions}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) scheduleCollapse();
+      }}
+    >
+      <div className="idleActionPanel" role="group" aria-label="LocalFlow quick actions">
+        <button
+          className="quickActionButton dictateAction"
+          type="button"
+          aria-label="Hold to dictate"
+          aria-pressed={holding}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || activePointer.current !== null) return;
+            event.preventDefault();
+            activePointer.current = event.pointerId;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            beginHolding();
+          }}
+          onPointerUp={finishPointerHold}
+          onPointerCancel={finishPointerHold}
+          onLostPointerCapture={finishPointerHold}
+          onKeyDown={(event) => {
+            if (!event.repeat && !keyboardHolding.current && (event.key === " " || event.key === "Enter")) {
+              event.preventDefault();
+              keyboardHolding.current = true;
+              beginHolding();
+            }
+          }}
+          onKeyUp={(event) => {
+            if (keyboardHolding.current && (event.key === " " || event.key === "Enter")) {
+              event.preventDefault();
+              keyboardHolding.current = false;
+              endHolding();
+            }
+          }}
+          onBlur={() => {
+            if (keyboardHolding.current) {
+              keyboardHolding.current = false;
+              endHolding();
+            }
+          }}
+          onClick={(event) => event.preventDefault()}
+        >
+          <Mic size={15} aria-hidden="true" />
+          <span>{holding ? "Listening…" : "Hold to dictate"}</span>
+        </button>
+
+        <div className="quickActionRight">
+          <button
+            className="quickActionButton"
+            type="button"
+            onClick={() => openDestination("open_new_note")}
+          >
+            <NotebookPen size={15} aria-hidden="true" />
+            <span>New note</span>
+          </button>
+          <button
+            className="quickIconButton"
+            type="button"
+            title="Open LocalFlow settings"
+            aria-label="Open LocalFlow settings"
+            onClick={() => openDestination("open_general_settings")}
+          >
+            <Settings size={16} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <button
+        className={`idleActionAnchor ${needsPermission ? "needsPermission" : ""}`}
+        type="button"
+        title="Open LocalFlow settings"
+        aria-label="Open LocalFlow settings"
+        onClick={() => openDestination("open_general_settings")}
+      >
+        <span className="idleAnchorBar" aria-hidden="true" />
+        <span className="idleAnchorMark" aria-hidden="true"><LocalFlowMark size={15} /></span>
+      </button>
+    </div>
+  );
+}
+
 function App() {
   const surface = new URLSearchParams(window.location.search).get("surface");
   const isOverlayWindow = surface ? surface === "overlay" : getCurrentWindow().label === "main";
@@ -1597,22 +1766,10 @@ function App() {
   const isCompact = status.state === "idle";
   const showSettingsAction = ["copied", "error", "permission_needed"].includes(status.state);
 
-  if (isCompact) {
-    return (
-      <main className="shell compact idle">
-        <button
-          className={`idlePill ${permissions.accessibility ? "" : "needsPermission"}`}
-          title="Open LocalFlow settings"
-          aria-label="Open LocalFlow settings"
-          onClick={() => invoke("open_diagnostics")}
-        />
-      </main>
-    );
-  }
-
   return (
-    <main className={`shell ${status.state} expanded`}>
-      <section className="flowPill" onMouseDown={startDragging}>
+    <main className={`shell ${isCompact ? "compact idle" : `${status.state} expanded`}`}>
+      <IdleQuickActions idle={isCompact} needsPermission={!permissions.accessibility} />
+      {!isCompact && <section className="flowPill" onMouseDown={startDragging}>
         <div className="statusSymbol" aria-hidden="true">{statusIcon(status.state)}</div>
         <div className="flowContent">
           <div className="flowHeadline">
@@ -1657,7 +1814,7 @@ function App() {
             className="pillIconButton"
             title="Open LocalFlow settings"
             aria-label="Open LocalFlow settings"
-            onClick={() => invoke("open_diagnostics")}
+            onClick={() => invoke("open_general_settings")}
           >
             <Settings size={17} />
           </button>
@@ -1683,7 +1840,7 @@ function App() {
               <Copy size={17} />
             </button>
           )}
-      </section>
+      </section>}
     </main>
   );
 }

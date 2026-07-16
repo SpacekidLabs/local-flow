@@ -71,6 +71,7 @@ impl FnGesture {
 pub(crate) enum ShortcutSource {
     Fallback,
     Function,
+    Overlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +321,12 @@ pub(crate) fn fn_listener_available(app: &tauri::AppHandle) -> bool {
     app.try_state::<ShortcutState>()
         .map(|state| state.fn_listener_available.load(Ordering::SeqCst))
         .unwrap_or(false)
+}
+
+pub(crate) fn dispatch(app: &tauri::AppHandle) -> Result<ShortcutDispatcher, String> {
+    app.try_state::<ShortcutState>()
+        .map(|state| state.dispatcher.clone())
+        .ok_or_else(|| "Shortcut manager is unavailable.".to_string())
 }
 
 #[cfg(target_os = "macos")]
